@@ -85,6 +85,14 @@ async function main() {
   assert.strictEqual(erases.length, 0, "must not erase an already-complete download");
   searchImpl = async () => [{ state: "in_progress" }];
 
+  // 5c. the download is no longer in the list at all: attempt nothing
+  fetches = []; cancels = []; erases = [];
+  searchImpl = async () => [];
+  await onCreated({ id: 998, url: "https://example.com/gone.bin" });
+  assert.strictEqual(cancels.length, 0, "must not cancel a download it cannot find");
+  assert.strictEqual(erases.length, 0, "must not erase a download it cannot find");
+  searchImpl = async () => [{ state: "in_progress" }];
+
   // 6. brute: 200 concurrent onCreated events, all handed off exactly once
   fetches = []; cancels = []; erases = []; badges = [];
   const events = Array.from({ length: 200 }, (_, i) => ({

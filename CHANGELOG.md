@@ -2,6 +2,16 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.4.2 — 2026-12-04
+
+### Fixed
+- **The cancel guard no longer treats a missing download as an in-progress one.** 0.4.1 wrote
+  `active = !found.length || found[0].state === "in_progress"`, so a download that had already
+  disappeared from the list still triggered a cancel and erase attempt. It now requires a found
+  entry in `in_progress`; a failed state lookup leaves the browser copy alone. Found by the critic
+  pass on the 0.4.1 diff.
+- The brute harness now covers the "download not found" case as well as the already-complete case.
+
 ## 0.4.1 — 2026-12-04
 
 ### Fixed

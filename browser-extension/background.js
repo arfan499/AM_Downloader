@@ -40,11 +40,11 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (result && result.ok) {
     // The POST is async; a tiny file can finish while it is in flight. Never cancel a download
     // that already completed, and only erase the browser entry we actually cancelled.
-    let active = true;
+    let active = false;
     try {
       const found = await chrome.downloads.search({ id: item.id });
-      active = !found.length || found[0].state === "in_progress";
-    } catch (_) { active = false; }
+      active = found.length > 0 && found[0].state === "in_progress";
+    } catch (_) { /* leave the browser copy alone */ }
     if (active) {
       try { await chrome.downloads.cancel(item.id); } catch (_) { /* already gone */ }
       try { await chrome.downloads.erase({ id: item.id }); } catch (_) { /* best effort */ }
