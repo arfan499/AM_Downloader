@@ -152,6 +152,19 @@ class LayeringTestCase(unittest.TestCase):
         modules = self._imported_modules(controller)
         self.assertNotIn("tkinter", modules)
 
+    def test_connections_text_shows_live_out_of_configured(self) -> None:
+        self.assertEqual(presenters.connections_text(0, 8), "0/8")
+        self.assertEqual(presenters.connections_text(6, 8), "6/8")
+        self.assertEqual(presenters.connections_text(8, 8), "8/8")
+        # Never render a negative or nonsense count in the table.
+        self.assertEqual(presenters.connections_text(-3, 8), "0/8")
+
+    def test_status_text_includes_connection_count(self) -> None:
+        text = presenters.status_text(1024.0, active=2, total=5, connections=11)
+        self.assertIn("11 conns", text)
+        self.assertIn("2 active", text)
+        self.assertIn("5 total", text)
+
 
 if __name__ == "__main__":
     unittest.main()

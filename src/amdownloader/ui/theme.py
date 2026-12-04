@@ -104,6 +104,13 @@ def apply_theme(root: tk.Misc, mode: str = "light") -> Theme:
     except tk.TclError:  # pragma: no cover - clam ships with Tk
         pass
 
+    # ttk widgets cover most of the window, but not all of it: the root's own background
+    # shows through padding and in any plain tk widget, and stays light without this.
+    try:
+        root.configure(background=palette["bg"])
+    except tk.TclError:  # pragma: no cover - headless Tk
+        pass
+
     style.configure(".", background=palette["bg"], foreground=palette["fg"],
                     font=base_font, borderwidth=0, focuscolor=palette["accent"])
     style.configure("TFrame", background=palette["bg"])
@@ -130,6 +137,34 @@ def apply_theme(root: tk.Misc, mode: str = "light") -> Theme:
     style.configure("Status.TLabel", background=palette["status_bg"],
                     foreground=palette["fg"], padding=(scale * 8, scale * 4))
     style.configure("Toolbar.TFrame", background=palette["bg"])
+    style.configure("TButton", background=palette["field"], foreground=palette["fg"],
+                    bordercolor=palette["border"], lightcolor=palette["field"],
+                    darkcolor=palette["border"])
+    style.map("TButton",
+              background=[("disabled", palette["bg"]), ("pressed", palette["select_bg"]),
+                          ("active", palette["select_bg"])],
+              foreground=[("disabled", palette["state_canceled"]),
+                          ("active", palette["select_fg"])])
+    for orient in ("Vertical", "Horizontal"):
+        style.configure(f"{orient}.TScrollbar",
+                        background=palette["field"], troughcolor=palette["bg"],
+                        bordercolor=palette["border"], arrowcolor=palette["fg"],
+                        lightcolor=palette["field"], darkcolor=palette["border"])
+        style.map(f"{orient}.TScrollbar",
+                  background=[("active", palette["select_bg"])],
+                  arrowcolor=[("active", palette["select_fg"])])
+    style.configure("TCombobox", fieldbackground=palette["field"], background=palette["field"],
+                    foreground=palette["fg"], arrowcolor=palette["fg"])
+    style.map("TCombobox",
+              fieldbackground=[("readonly", palette["field"])],
+              foreground=[("readonly", palette["fg"])])
+    try:
+        root.option_add("*TCombobox*Listbox.background", palette["field"])
+        root.option_add("*TCombobox*Listbox.foreground", palette["fg"])
+        root.option_add("*TCombobox*Listbox.selectBackground", palette["select_bg"])
+        root.option_add("*TCombobox*Listbox.selectForeground", palette["select_fg"])
+    except tk.TclError:  # pragma: no cover - headless Tk
+        pass
     style.configure("Progressbar.Horizontal.TProgressbar", background=palette["accent"],
                     troughcolor=palette["field"], bordercolor=palette["border"])
     return Theme(scale=scale, mode=mode, palette=palette, base_font=base_font,

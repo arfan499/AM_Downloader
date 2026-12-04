@@ -28,6 +28,7 @@ COLUMNS = (
     ("size", "column_size", 90, False),
     ("progress", "column_progress", 90, False),
     ("speed", "column_speed", 95, False),
+    ("conns", "column_conns", 70, False),
     ("eta", "column_eta", 85, False),
     ("state", "column_state", 100, False),
     ("host", "column_host", 170, False),
@@ -238,6 +239,8 @@ class MainWindow:
             presenters.format_size(view.size),
             percent,
             speed_text,
+            presenters.connections_text(
+                live.active_workers if live is not None else 0, view.conns),
             eta_text,
             presenters.state_label(view.state),
             view.host or TEXT["not_available"],
@@ -334,13 +337,16 @@ class MainWindow:
             return
         active = 0
         total_speed = 0.0
+        connections = 0
         for view in self._views.values():
             if view.state == "active":
                 active += 1
                 live = self._live.get(view.id)
                 if live is not None:
                     total_speed += max(0.0, live.speed)
-        self._status_var.set(presenters.status_text(total_speed, active, len(self._views)))
+                    connections += max(0, live.active_workers)
+        self._status_var.set(
+            presenters.status_text(total_speed, active, len(self._views), connections))
 
     # -- periodic refresh --------------------------------------------------
 

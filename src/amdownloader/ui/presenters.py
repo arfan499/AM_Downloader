@@ -116,9 +116,18 @@ def name_label(path: str, fallback: str = "") -> str:
     return name or fallback
 
 
-def status_text(total_speed: float, active: int, total: int) -> str:
-    """Status bar line: aggregate speed, active and total download counts."""
-    return f"{format_speed(total_speed)}  |  {active} active  |  {total} total"
+def status_text(total_speed: float, active: int, total: int,
+                connections: int = 0) -> str:
+    """Status bar line: aggregate speed, active connections, download counts."""
+    return (f"{format_speed(total_speed)}  |  {connections} conns"
+            f"  |  {active} active  |  {total} total")
+
+
+def connections_text(active: int, configured: int) -> str:
+    """``4/8`` style cell: connections working right now out of the configured count."""
+    active = max(0, int(active))
+    configured = max(0, int(configured))
+    return f"{active}/{configured}"
 
 
 __all__ = [
@@ -126,6 +135,7 @@ __all__ = [
     "UNKNOWN_ETA",
     "UNKNOWN_PERCENT",
     "UNKNOWN_SIZE",
+    "connections_text",
     "eta_seconds",
     "format_eta",
     "format_size",

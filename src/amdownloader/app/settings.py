@@ -67,7 +67,9 @@ def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
     """Read settings from *path* (or the default location); never raises."""
     target = Path(path) if path is not None else config_path()
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        # utf-8-sig tolerates a BOM: Notepad and PowerShell both write one, and a BOM made
+        # json.loads fail, which silently reset every setting to its default.
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return default_settings()
     if not isinstance(raw, dict):

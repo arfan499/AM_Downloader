@@ -19,6 +19,7 @@ TEXT: dict[str, str] = {    # window
     "column_size": "Size",
     "column_progress": "Progress",
     "column_speed": "Speed",
+    "column_conns": "Conns",
     "column_eta": "ETA",
     "column_state": "State",
     "column_host": "Host",
