@@ -21,7 +21,7 @@ from amdownloader.ui.add_dialog import AddDialog
 from amdownloader.ui.pump import EventPump
 from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.strings import TEXT
-from amdownloader.ui.theme import apply_theme, tag_colors
+from amdownloader.ui.theme import apply_theme, resolve_mode, tag_colors
 
 COLUMNS = (
     ("name", "column_name", 260, True),
@@ -359,10 +359,22 @@ class MainWindow:
         self._refresh_id = None
         if self._closed:
             return
+        self._follow_system_theme()
         self._sync_rows()
         self._update_details()
         self._update_status()
         self._schedule_refresh()
+
+    def _follow_system_theme(self) -> None:
+        """Re-theme while the theme is "auto" and Windows switches light/dark."""
+        if self.settings.theme != "auto":
+            return
+        resolved = resolve_mode("auto")
+        if resolved == self.theme.mode:
+            return
+        self.theme = apply_theme(self.root, "auto")
+        self._configure_tags()
+        self._sync_rows()
 
     # -- toolbar actions ---------------------------------------------------
 

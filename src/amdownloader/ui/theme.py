@@ -14,36 +14,36 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 PALETTES: dict[str, dict[str, str]] = {    "light": {
-        "bg": "#f2f4f7",
-        "fg": "#1c2530",
-        "field": "#ffffff",
-        "accent": "#2f6fd0",
-        "select_bg": "#cfe2ff",
-        "select_fg": "#101820",
-        "border": "#c9d2dc",
-        "status_bg": "#e6eaf0",
-        "state_active": "#1c2530",
-        "state_complete": "#1d7a3c",
-        "state_paused": "#8a5b00",
-        "state_failed": "#b3261e",
-        "state_canceled": "#5f6b7a",
-        "state_queued": "#44556a",
+        "bg": "#eef0f3",
+        "fg": "#1f262e",
+        "field": "#fbfcfd",
+        "accent": "#4a6d8c",
+        "select_bg": "#c6d6e4",
+        "select_fg": "#161c23",
+        "border": "#c3cad2",
+        "status_bg": "#e3e6ea",
+        "state_active": "#1f262e",
+        "state_complete": "#2f6b4f",
+        "state_paused": "#7a5a1e",
+        "state_failed": "#9b3b34",
+        "state_canceled": "#5c6672",
+        "state_queued": "#44515f",
     },
     "dark": {
-        "bg": "#1f242b",
-        "fg": "#e6ebf2",
-        "field": "#2a313a",
-        "accent": "#5b9bff",
-        "select_bg": "#35506f",
-        "select_fg": "#f4f8ff",
-        "border": "#3a434e",
-        "status_bg": "#171b21",
-        "state_active": "#e6ebf2",
-        "state_complete": "#5ed07e",
-        "state_paused": "#e2b45a",
-        "state_failed": "#ff6b60",
-        "state_canceled": "#9aa6b4",
-        "state_queued": "#9fb3c8",
+        "bg": "#22262b",
+        "fg": "#d6dce3",
+        "field": "#2b3037",
+        "accent": "#7a9cbe",
+        "select_bg": "#3a4a5b",
+        "select_fg": "#eef3f8",
+        "border": "#39404a",
+        "status_bg": "#1b1f24",
+        "state_active": "#d6dce3",
+        "state_complete": "#7fbf95",
+        "state_paused": "#d3ae6a",
+        "state_failed": "#e08880",
+        "state_canceled": "#98a2ae",
+        "state_queued": "#9fb0c2",
     },
 }
 
@@ -80,9 +80,35 @@ def dpi_scale(root: tk.Misc) -> float:
     return max(1.0, round(pixels / 96.0, 2))
 
 
+def detect_system_mode(default: str = "dark") -> str:
+    """Return ``"dark"`` or ``"light"`` from the Windows app-theme preference.
+
+    That is the setting under Settings > Personalisation > Colours ("Choose your default app
+    mode"), which is the one that governs app chrome. Anything unexpected (not Windows, no
+    key, an odd value) falls back to *default* rather than guessing.
+    """
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return "light" if int(value) == 1 else "dark"
+    except Exception:  # pragma: no cover - not Windows, or the key is absent
+        return default
+
+
+def resolve_mode(mode: str) -> str:
+    """Turn a settings value (``light``/``dark``/``auto``) into a concrete palette name."""
+    mode = (mode or "").strip().lower()
+    if mode == "auto":
+        return detect_system_mode()
+    return mode if mode in PALETTES else "light"
+
+
 def apply_theme(root: tk.Misc, mode: str = "light") -> Theme:
     """Apply the clam theme, DPI scaling and palette; return the :class:`Theme`."""
-    mode = mode if mode in PALETTES else "light"
+    mode = resolve_mode(mode)
     palette = PALETTES[mode]
     scale = dpi_scale(root)
     try:
@@ -222,4 +248,5 @@ def tag_colors(mode: str = "light") -> dict[str, str]:
     }
 
 
-__all__ = ["PALETTES", "Theme", "apply_theme", "dpi_scale", "style_window", "tag_colors"]
+__all__ = ["PALETTES", "Theme", "apply_theme", "detect_system_mode", "dpi_scale",
+           "resolve_mode", "style_window", "tag_colors"]

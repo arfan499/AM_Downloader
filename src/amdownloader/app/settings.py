@@ -16,9 +16,9 @@ from pathlib import Path
 from amdownloader.util.paths import appdata_dir, default_download_dir
 
 CONFIG_NAME = "config.json"
-THEMES = ("light", "dark")
+THEMES = ("light", "dark", "auto")
 MIN_CONNS = 1
-MAX_CONNS = 32
+MAX_CONNS = 64
 MIN_CONCURRENT = 1
 MAX_CONCURRENT = 16
 

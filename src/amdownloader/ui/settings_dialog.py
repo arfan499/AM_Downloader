@@ -20,6 +20,14 @@ from amdownloader.app.settings import (
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import style_window
 
+#: Combobox label -> settings value.  "Auto" means "follow the Windows app theme".
+THEME_LABELS = {
+    "light": "Light",
+    "dark": "Dark",
+    "auto": "Auto (follow Windows)",
+}
+THEME_VALUES = {label: value for value, label in THEME_LABELS.items()}
+
 
 class SettingsDialog:
     """A modal toplevel; ``result`` is ``None`` until OK is pressed."""
@@ -38,9 +46,8 @@ class SettingsDialog:
         self._conns_var = tk.StringVar(value=str(settings.max_conns))
         self._concurrent_var = tk.StringVar(value=str(settings.max_concurrent))
         self._clipboard_var = tk.BooleanVar(value=settings.clipboard_monitor)
-        theme_label = TEXT["settings_theme_light"] if settings.theme == "light" \
-            else TEXT["settings_theme_dark"]
-        self._theme_var = tk.StringVar(value=theme_label)
+        self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
+                                                            TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
 
         ttk.Label(self.window, text=TEXT["settings_folder"]).grid(
@@ -67,9 +74,9 @@ class SettingsDialog:
 
         ttk.Label(self.window, text=TEXT["settings_theme"]).grid(
             row=4, column=0, sticky="w", padx=10, pady=4)
-        theme_labels = [TEXT["settings_theme_light"], TEXT["settings_theme_dark"]]
+        theme_labels = list(THEME_LABELS.values())
         ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
-                     state="readonly", width=12).grid(row=4, column=1, sticky="w", pady=4)
+                     state="readonly", width=22).grid(row=4, column=1, sticky="w", pady=4)
 
         ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
             row=5, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
@@ -104,7 +111,7 @@ class SettingsDialog:
         except ValueError:
             self._error_var.set(TEXT["settings_bad_number"])
             return
-        theme = "light" if self._theme_var.get() == TEXT["settings_theme_light"] else "dark"
+        theme = THEME_VALUES.get(self._theme_var.get(), "light")
         if theme not in THEMES:  # pragma: no cover - combobox is read-only
             theme = "light"
         self.result = Settings(
