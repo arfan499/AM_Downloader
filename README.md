@@ -66,6 +66,8 @@ Requires Python 3.12 with tkinter. No other packages are needed at runtime.
 - Automatic backoff and dial-down when a host answers HTTP 429.
 - Safe filenames derived from the response, sanitised for Windows.
 - tkinter GUI with a download list, progress, speed, ETA and a details pane.
+- Closing the window minimises to the taskbar and keeps downloads running; Quit exits.
+- Optional start with Windows, starting minimised.
 - Diagnostic CLI: `python -m amdownloader.cli URL -o out --conns N`
 
 ## How it gets its speed

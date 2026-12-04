@@ -17,6 +17,7 @@ GUI_USAGE = (
     "AM Downloader\n"
     "\n"
     "  python -m amdownloader                 open the download manager\n"
+    "  python -m amdownloader --minimized     start minimised (used at login)\n"
     "  python -m amdownloader --smoke         create the window, pump once, exit 0\n"
     "  python -m amdownloader URL -o PATH     run the command-line engine\n"
 )
@@ -75,10 +76,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "-h" in arguments or "--help" in arguments:
         _write(GUI_USAGE)
         return 0
-    return run_gui(smoke="--smoke" in arguments)
+    if "--version" in arguments or "-V" in arguments:
+        from amdownloader import __version__
+
+        _write(f"AM Downloader {__version__}\n")
+        return 0
+    return run_gui(smoke="--smoke" in arguments, minimized="--minimized" in arguments)
 
 
-def run_gui(smoke: bool = False) -> int:
+def run_gui(smoke: bool = False, minimized: bool = False) -> int:
     """Build the controller and window, then run (or smoke-test) the main loop."""
     enable_dpi_awareness()
 
@@ -102,6 +108,9 @@ def run_gui(smoke: bool = False) -> int:
             _write("AM Downloader GUI ready\n")
             window.close()
             return 0
+        if minimized:
+            # Started at login: keep out of the way, stay reachable from the taskbar.
+            root.iconify()
         root.mainloop()
     finally:
         controller.close(timeout=5.0)

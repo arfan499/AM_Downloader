@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to AM Downloader. Version numbers follow semver.
+
+## 0.2.0 — 2026-12-04
+
+Second public build. The download engine is unchanged in how it writes bytes; what changed is
+what the app tells you and what it does around the edges.
+
+### Added
+- **About window** (toolbar): author, country, version, GitHub link, licence.
+- **Start with Windows**, via a per-user Run key (no admin). Starts minimised. If Windows
+  refuses the registry write, the setting reverts and says so.
+- **Close keeps running**: the window's X minimises to the taskbar and downloads continue.
+  `Quit` is the real exit.
+- **Clipboard watching** now actually works: copying an http(s) link opens the Add dialog
+  pre-filled. The setting existed in 0.1.0 but nothing read it.
+- **Live `Conns` column** (`active/configured`) and a connection total in the status bar.
+- **Auto connection tuning**: starts at 8, tries more while speed is at its best, undoes the
+  growth and lowers the ceiling if the extra connections do not buy at least 2% throughput.
+- **Auto theme**: follows the Windows light/dark app setting, re-applied while running.
+- **Matte light and dark palettes**; dialogs and the title bar are themed too.
+- **CLI `amdl`**: `--json` (one object on stdout), `--json-progress`, exit codes
+  `0/1/2/130`, `--conns` up to 999, `--no-auto`.
+- **Per-user installer** (`install.ps1`) and `INSTALL.txt` for end users; the release zip
+  ships the GUI, `amdl.exe` and the uninstaller.
+
+### Fixed
+- `config.json` with a UTF-8 BOM (Notepad/PowerShell) made every setting silently fall back
+  to defaults — including resetting the theme and the connection limit.
+- Packaging: `--windowed` builds have `sys.stdout = None`, which crashed the GUI at startup
+  and the CLI on its first print.
+- `DownloadResult.fetched_bytes` was always 0 (counters read after the workers were dropped).
+- A 429 on the initial HEAD probe killed the download instead of being retried.
+- Auto-tuning never added connections: it required throughput to exceed its own best before
+  growing, which cannot happen. Measured on a throttled 48 MiB file: 8 workers / 38.5 s
+  before, 31 workers / 11.1 s after.
+- With `theme: auto` on a dark Windows, row text used the light palette — dark-on-dark,
+  unreadable.
+- Fold-back could abandon bytes while every invariant still reported "complete".
+- Resume wrote two content generations into one file when the resource changed mid-download.
+- Redirects forwarded `Authorization` and `Cookie` to a different host.
+- Filenames derived from `Content-Disposition` could escape the download directory.
+
+### Known limitations
+- No torrent or magnet support (out of scope for v1/v2; see README).
+- No browser download interception; there is no supported Windows API for it. Clipboard
+  watching and the CLI are the supported paths.
+- The build is unsigned, so SmartScreen warns on first run.
+- Windows-only.
+
+## 0.1.0 — 2026-12-04
+
+First build: segmented multi-connection engine, crash-safe resume, tkinter GUI, PyInstaller
+packaging.

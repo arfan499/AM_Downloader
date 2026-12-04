@@ -70,7 +70,7 @@ class MainWindow:
         self._build()
         self.pump = EventPump(root, controller.bus, self.handle_event)
         self.pump.start()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_request)
         self._sync_rows()
         self._update_details()
         self._update_status()
@@ -111,6 +111,7 @@ class MainWindow:
             ("toolbar_remove", self._on_remove),
             ("toolbar_settings", self._on_settings),
             ("toolbar_about", self._on_about),
+            ("toolbar_quit", self.close),
         )
         self.buttons: dict[str, ttk.Button] = {}
         for index, (key, command) in enumerate(specs):
@@ -445,6 +446,18 @@ class MainWindow:
     def _on_about(self) -> None:
         dialog = AboutDialog(self.root)
         self.root.wait_window(dialog.window)
+
+    def _on_close_request(self) -> None:
+        """The window's X button.
+
+        Closing the window of a download manager should not stop a 6 GB transfer, so by
+        default it minimises and downloads continue. Quit in the toolbar is the real exit.
+        """
+        if self.settings.close_to_tray:
+            self._show_message(TEXT["status_minimised"])
+            self.root.iconify()
+            return
+        self.close()
 
     def _on_settings(self) -> None:
         dialog = SettingsDialog(self.root, self.settings)

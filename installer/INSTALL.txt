@@ -1,4 +1,4 @@
-AM Downloader 0.1.0 - Windows
+AM Downloader 0.2.0 - Windows
 =============================
 
 Designed and developed by Arfan Mahmood (Pakistan)
@@ -51,9 +51,14 @@ USING IT
 Connections: up to 999 per download. Leave "Choose automatically" ticked and the app raises
 and lowers the count based on the speed it actually gets.
 
+Closing the window: it minimises to the taskbar and downloads keep running. Use the Quit
+button to actually exit. Settings > "Closing the window keeps it running" turns that off
+if you prefer the X to exit.
+
 Clipboard: Settings > "Watch the clipboard for URLs" opens the Add dialog when you copy a link.
 
-Start with Windows: Settings > "Start with Windows".
+Start with Windows: Settings > "Start with Windows". It starts minimised in the taskbar, not
+as an open window.
 
 
 TROUBLESHOOTING

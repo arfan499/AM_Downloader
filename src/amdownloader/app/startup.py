@@ -14,12 +14,16 @@ VALUE_NAME = "AMDownloader"
 
 
 def launch_command() -> str:
-    """Return the command Windows should run at login for *this* installation."""
+    """Return the command Windows should run at login for *this* installation.
+
+    ``--minimized`` keeps the window out of the way at login; the app still starts and can
+    be opened from the taskbar.
+    """
     executable = Path(sys.executable)
     if getattr(sys, "frozen", False):
-        return f'"{executable}"'
+        return f'"{executable}" --minimized'
     # Running from a source checkout: keep the interpreter and the module together.
-    return f'"{executable}" -m amdownloader'
+    return f'"{executable}" -m amdownloader --minimized'
 
 
 def is_enabled() -> bool:

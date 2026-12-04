@@ -36,6 +36,8 @@ class Settings:
     auto_conns: bool = True
     #: Start with Windows (per-user Run key).
     start_with_windows: bool = False
+    #: Close button minimises to the taskbar and keeps downloads running.
+    close_to_tray: bool = True
 
     def normalized(self) -> "Settings":
         """Return a copy with every field inside its legal range."""
@@ -49,6 +51,7 @@ class Settings:
             theme=theme,
             auto_conns=bool(self.auto_conns),
             start_with_windows=bool(self.start_with_windows),
+            close_to_tray=bool(self.close_to_tray),
         )
 
 

@@ -15,6 +15,7 @@ TEXT: dict[str, str] = {    # window
     "toolbar_remove": "Remove",
     "toolbar_settings": "Settings",
     "toolbar_about": "About",
+    "toolbar_quit": "Quit",
     # about window
     "about_title": "About AM Downloader",
     "about_version": "Version {version}",
@@ -68,6 +69,8 @@ TEXT: dict[str, str] = {    # window
     "settings_auto_conns": "Choose automatically (up to the limit)",
     "settings_clipboard": "Watch the clipboard for URLs",
     "settings_startup": "Start with Windows",
+    "settings_close_to_tray": "Closing the window keeps it running (minimise to taskbar)",
+    "status_minimised": "Still running in the taskbar. Use Quit to exit.",
     "settings_startup_failed": "Windows refused to register the startup entry. "
                                "The setting has been turned back off.",
     "settings_theme": "Theme:",
