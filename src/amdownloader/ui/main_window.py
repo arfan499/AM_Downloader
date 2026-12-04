@@ -22,6 +22,7 @@ from amdownloader.ui.pump import EventPump
 from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import apply_theme, resolve_mode, tag_colors
+from amdownloader.util.urlutil import is_http_url
 
 COLUMNS = (
     ("name", "column_name", 260, True),
@@ -55,6 +56,8 @@ class MainWindow:
         self._refresh_id: str | None = None
         self._message = ""
         self._message_until = 0.0
+        self._clipboard_seen = ""
+        self._clipboard_busy = False
 
         self.root.title(TEXT["app_title"])
         self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
@@ -360,6 +363,7 @@ class MainWindow:
         if self._closed:
             return
         self._follow_system_theme()
+        self._check_clipboard()
         self._sync_rows()
         self._update_details()
         self._update_status()
@@ -376,11 +380,40 @@ class MainWindow:
         self._configure_tags()
         self._sync_rows()
 
+    def _check_clipboard(self) -> None:
+        """Offer a download when a URL lands on the clipboard (Settings > clipboard).
+
+        Never steals focus mid-dialog, never re-prompts for the same text, and never blocks
+        the pump loop: the dialog is opened from an ``after`` callback.
+        """
+        if not self.settings.clipboard_monitor or self._clipboard_busy:
+            return
+        try:
+            if self.root.grab_current() is not None:
+                return
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            return
+        if not is_http_url(text):
+            return
+        url = text.strip()
+        if url == self._clipboard_seen:
+            return
+        self._clipboard_seen = url
+        self._clipboard_busy = True
+        self.root.after(10, lambda: self._offer_clipboard(url))
+
+    def _offer_clipboard(self, url: str) -> None:
+        try:
+            self._on_add(initial_url=url)
+        finally:
+            self._clipboard_busy = False
+
     # -- toolbar actions ---------------------------------------------------
 
-    def _on_add(self) -> None:
+    def _on_add(self, initial_url: str = "") -> None:
         dialog = AddDialog(self.root, default_folder=self.settings.default_folder,
-                           max_conns=self.settings.max_conns)
+                           max_conns=self.settings.max_conns, initial_url=initial_url)
         self.root.wait_window(dialog.window)
         if dialog.result is None:
             return

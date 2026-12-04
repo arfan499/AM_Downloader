@@ -90,3 +90,19 @@ def strip_credentials(url: str) -> str:
         return url
     host = parsed.netloc.rsplit("@", 1)[1]
     return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
+
+
+def is_http_url(text: str) -> bool:
+    """True when *text* is a fetchable http(s) URL with a host.
+
+    Used by the clipboard watcher, which sees arbitrary text and must not open a dialog
+    for every copied word.
+    """
+    candidate = (text or "").strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return False
+    try:
+        parts = split_url(candidate)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.host)

@@ -406,6 +406,9 @@ class DownloadEngine:
                 self._abort_workers()
                 for thread in stuck:
                     thread.join(timeout=5.0)
+            # Bank the counters before dropping the workers: the result is built after this
+            # block, and reading the (now empty) worker list reported fetched_bytes = 0.
+            self._extra_fetched += sum(worker.stats.bytes_fetched for worker in workers)
             with self._workers_lock:
                 self._workers = []
 

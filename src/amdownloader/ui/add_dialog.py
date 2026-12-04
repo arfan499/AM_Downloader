@@ -20,7 +20,7 @@ class AddDialog:
     """A modal toplevel; ``result`` is ``None`` until OK is pressed."""
 
     def __init__(self, parent: tk.Misc, default_folder: str = "",
-                 max_conns: int = 8) -> None:
+                 max_conns: int = 8, initial_url: str = "") -> None:
         self.result: dict[str, object] | None = None
         self.window = tk.Toplevel(parent)
         style_window(self.window)
@@ -30,7 +30,7 @@ class AddDialog:
         self.window.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self.window.columnconfigure(1, weight=1)
 
-        self._url_var = tk.StringVar(master=self.window)
+        self._url_var = tk.StringVar(master=self.window, value=initial_url)
         self._filename_var = tk.StringVar(master=self.window)
         self._folder_var = tk.StringVar(master=self.window, value=default_folder)
         self._conns_var = tk.StringVar(master=self.window, value=str(max_conns))

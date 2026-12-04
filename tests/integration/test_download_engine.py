@@ -30,6 +30,10 @@ class DownloadEngineTests(ServerTestCase):
         self.assertEqual(sha256_file(dest), sha256_bytes(server.payload))
         self.assertEqual(dest.read_bytes(), server.payload)
         self.assertFalse(Path(str(dest) + ".amdl-part").exists())
+        # Regression: fetched_bytes used to read the worker list after it was cleared,
+        # so it always reported 0 even for a completed download.
+        self.assertGreaterEqual(result.fetched_bytes, size)
+        self.assertLessEqual(result.fetched_bytes, size + 1024 * 1024)
 
         rows = store.last_snapshot()
         self.assertTrue(rows)
@@ -103,8 +107,7 @@ class DownloadEngineTests(ServerTestCase):
         self.assertEqual(result.restarts, 1)
         self.assertEqual(dest.read_bytes(), server.payload)
 
-    def test_429_on_the_probe_is_retried_not_fatal(self) -> None:
-        # Regression: a host that throttles the very first request used to kill the download
+    def test_429_on_the_probe_is_retried_not_fatal(self) -> None:        # Regression: a host that throttles the very first request used to kill the download
         # outright, because probe() had no retry and RateLimited escaped to the caller.
         size = 256 * 1024
         server = self.serve(size=size, seed=3, fail_429_count=1)
