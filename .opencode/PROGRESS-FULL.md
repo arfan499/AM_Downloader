@@ -128,6 +128,18 @@ Known defects / carried uncertainty:
 - No build/test commands exist yet; PROGRESS.md §Verification is TBD on purpose.
 
 ## Gotchas
+
+### KNOWN FLAKE (open, 2026-12-04)
+`tests/integration/test_download_engine.py::test_429_dials_down_and_still_completes` is
+non-deterministic: the builder saw 143/143 OK, the orchestrator's next run failed this one with
+`AssertionError: 0 not greater than or equal to 1` on `server.status_counts[429]`. The download
+completed without the server ever answering 429, so either the rate-limit window let every request
+through or the engine finished before the threshold was crossed. Fix by forcing the condition (tight
+global rate limit, more segments than the window allows) so at least one 429 MUST occur, rather than
+hoping timing produces one. A gate that passes 4 runs in 5 is not a gate.
+Same run also showed `ResourceWarning: unclosed <socket ...>` at `engine/worker.py:181` — a socket
+leak on the retry path. Fix before release.
+
 - Windows GUI distribution: single-file publish requires `--self-contained` for machines without
   .NET; MSIX needs a signing certificate. Decide packaging before the first release build.
 - Bandwidth saturation is usually limited by server-side per-connection limits, not by the client;

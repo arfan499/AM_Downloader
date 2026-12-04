@@ -1,12 +1,117 @@
-"""``python -m amdownloader`` entry point.
+"""``python -m amdownloader`` entry point: the GUI, with the CLI kept for scripts.
 
-The GUI is a later milestone; until then the module runs the CLI engine.  The same
-argument handling is used so ``python -m amdownloader URL -o out`` works.
+Dispatch rule: if any non-option argument is present (the CLI's URL positional), the
+command-line engine runs exactly as before, so scripts and the integration tests that call
+``python -m amdownloader URL -o out`` keep working.  Otherwise the window starts.
+
+DPI awareness must be set before the Tk root exists, so tkinter is imported inside
+:func:`run_gui`, after :func:`enable_dpi_awareness`.
 """
 
 from __future__ import annotations
 
-from amdownloader.cli import main
+import sys
+from collections.abc import Sequence
+
+GUI_USAGE = (
+    "AM Downloader\n"
+    "\n"
+    "  python -m amdownloader                 open the download manager\n"
+    "  python -m amdownloader --smoke         create the window, pump once, exit 0\n"
+    "  python -m amdownloader URL -o PATH     run the command-line engine\n"
+)
+
+
+def enable_dpi_awareness() -> bool:
+    """Ask Windows for per-monitor DPI awareness; harmless when unavailable."""
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
+        return True
+    except Exception:
+        return False
+
+
+def looks_like_cli(argv: Sequence[str]) -> bool:
+    """True when a positional argument (the CLI's URL) is present."""
+    return any(not argument.startswith("-") for argument in argv)
+
+
+def _write(text: str) -> None:
+    """Write to stdout when one exists.
+
+    A PyInstaller ``--windowed`` build has ``sys.stdout is None``, so an unguarded
+    ``sys.stdout.write`` raises AttributeError and kills the process at startup.
+    """
+    stream = sys.stdout
+    if stream is not None:
+        stream.write(text)
+        stream.flush()
+
+
+def _ensure_streams() -> None:
+    """Give a ``--windowed`` build somewhere to write.
+
+    PyInstaller's windowed mode sets ``sys.stdout`` and ``sys.stderr`` to ``None``.
+    Anything that prints — the CLI progress line, a traceback dump — would raise
+    AttributeError and exit 1 before doing useful work. Point them at the null device.
+    """
+    import os
+
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _ensure_streams()
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if looks_like_cli(arguments):
+        from amdownloader.cli import main as cli_main
+
+        return cli_main(arguments)
+    if "-h" in arguments or "--help" in arguments:
+        _write(GUI_USAGE)
+        return 0
+    return run_gui(smoke="--smoke" in arguments)
+
+
+def run_gui(smoke: bool = False) -> int:
+    """Build the controller and window, then run (or smoke-test) the main loop."""
+    enable_dpi_awareness()
+
+    import tkinter as tk
+
+    from amdownloader.app.controller import DownloadController
+    from amdownloader.app.events import EventBus
+    from amdownloader.app.settings import load_settings
+    from amdownloader.ui.main_window import MainWindow
+
+    settings = load_settings()
+    bus = EventBus()
+    controller = DownloadController(bus=bus, settings=settings)
+    controller.start()
+
+    root = tk.Tk()
+    try:
+        window = MainWindow(root, controller, settings)
+        if smoke:
+            window.pump.pump_once()
+            _write("AM Downloader GUI ready\n")
+            window.close()
+            return 0
+        root.mainloop()
+    finally:
+        controller.close(timeout=5.0)
+        bus.close()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+    return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

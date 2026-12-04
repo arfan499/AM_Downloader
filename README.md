@@ -1,0 +1,85 @@
+# AM Downloader
+
+AM Downloader is a free, open-source download manager for Windows 10 and 11 that splits one file across several parallel HTTP Range connections, writes the pieces into a single preallocated file, and resumes after a crash.
+
+## Why another download manager
+
+- Many servers limit throughput per connection. A single stream leaves bandwidth unused; parallel Range requests use more of it.
+- Resume is treated as a first-class case: progress lives in SQLite, every ranged request carries `If-Range`, and a changed remote file restarts the download instead of corrupting it.
+- It is MIT-licensed and built on the Python standard library, so there is no account, no bundleware, and no runtime dependency.
+
+## Status
+
+0.x. It works and it is tested, but the interface and the state format can still change.
+
+- 143 unit and integration tests pass: `python -m unittest discover -s tests -t . -v`
+- A 64 MiB download over 4 connections completed byte-identical (SHA-256 match) in 0.44 s against the local test server.
+- The Windows build is unsigned. There is no torrent support and no macOS or Linux build.
+
+## Install and run
+
+### About the SmartScreen warning
+
+The executable is not code-signed, so Windows SmartScreen shows "Windows protected your PC" the first time you run it. This is a signing cost, not a detection. To continue, click **More info**, then **Run anyway**. If you would rather not trust a prebuilt binary, build it yourself with the steps below.
+
+### Build from source
+
+```
+git clone https://github.com/arfan499/am-downloader.git
+cd am-downloader
+python -m venv .venv
+.venv\Scripts\pip install pyinstaller
+set PYTHONPATH=src
+.venv\Scripts\python -m amdownloader
+```
+
+To produce a standalone executable:
+
+```
+pyinstaller --windowed --name AMDownloader src\amdownloader\__main__.py
+```
+
+Requires Python 3.12 with tkinter. No other packages are needed at runtime.
+
+## Features
+
+- Multi-connection segmented download over HTTP Range requests, written directly into a preallocated file at absolute offsets.
+- Resume after pause or crash from SQLite state, with `If-Range` validation and automatic restart when the remote file changes.
+- Queue with pause, resume and remove.
+- Per-download connection count.
+- Automatic backoff and dial-down when a host answers HTTP 429.
+- Safe filenames derived from the response, sanitised for Windows.
+- tkinter GUI with a download list, progress, speed, ETA and a details pane.
+- Diagnostic CLI: `python -m amdownloader.cli URL -o out --conns N`
+
+## How it gets its speed
+
+Speed comes from concurrency, not from a faster single stream: the file is cut into byte ranges that are fetched at the same time. That only helps when the host limits each connection. Against a server throttling each connection to 1.64 MB/s, throughput measured 1.57 / 6.27 / 12.72 / 25.28 MB/s at 1 / 4 / 8 / 16 connections.
+
+Against servers that do not throttle per connection, extra connections can be neutral or slower, and some hosts answer 429. If a download is slow, raise the connection count for that host; if it stalls or gets rate-limited, lower it.
+
+## Not supported
+
+- Torrents and magnet links.
+- Ripping from video sites.
+- macOS and Linux.
+
+## Development
+
+Run the test suite (no internet access needed, all network tests use the bundled local server):
+
+```
+python -m unittest discover -s tests -t . -v
+```
+
+| Path | Contents |
+|---|---|
+| `src/amdownloader/` | Engine, filesystem helpers, state store, GUI, application entry points |
+| `tests/` | Unit and integration tests |
+| `tools/testserver/` | Local controllable HTTP server used by the tests |
+| `plans/` | Design documents |
+| `spike/` | Throughput experiments |
+
+## Licence
+
+MIT. See `LICENSE`.

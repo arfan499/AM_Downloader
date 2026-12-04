@@ -1,0 +1,129 @@
+"""Modal settings dialog backed by :mod:`amdownloader.app.settings`.
+
+The dialog never writes to disk itself; it returns a new :class:`Settings` in ``result``
+and the window saves it, so persistence stays in one place.
+"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+from amdownloader.app.settings import (
+    MAX_CONCURRENT,
+    MAX_CONNS,
+    MIN_CONCURRENT,
+    MIN_CONNS,
+    THEMES,
+    Settings,
+)
+from amdownloader.ui.strings import TEXT
+
+
+class SettingsDialog:
+    """A modal toplevel; ``result`` is ``None`` until OK is pressed."""
+
+    def __init__(self, parent: tk.Misc, settings: Settings) -> None:
+        self.result: Settings | None = None
+        self.window = tk.Toplevel(parent)
+        self.window.title(TEXT["settings_title"])
+        self.window.transient(parent)
+        self.window.resizable(False, False)
+        self.window.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.window.columnconfigure(1, weight=1)
+
+        self._folder_var = tk.StringVar(value=settings.default_folder)
+        self._conns_var = tk.StringVar(value=str(settings.max_conns))
+        self._concurrent_var = tk.StringVar(value=str(settings.max_concurrent))
+        self._clipboard_var = tk.BooleanVar(value=settings.clipboard_monitor)
+        theme_label = TEXT["settings_theme_light"] if settings.theme == "light" \
+            else TEXT["settings_theme_dark"]
+        self._theme_var = tk.StringVar(value=theme_label)
+        self._error_var = tk.StringVar()
+
+        ttk.Label(self.window, text=TEXT["settings_folder"]).grid(
+            row=0, column=0, sticky="w", padx=10, pady=(10, 4))
+        ttk.Entry(self.window, textvariable=self._folder_var, width=48).grid(
+            row=0, column=1, sticky="ew", pady=(10, 4))
+        ttk.Button(self.window, text=TEXT["add_browse"], command=self._browse).grid(
+            row=0, column=2, padx=(6, 10), pady=(10, 4))
+
+        ttk.Label(self.window, text=TEXT["settings_conns"]).grid(
+            row=1, column=0, sticky="w", padx=10, pady=4)
+        ttk.Spinbox(self.window, from_=MIN_CONNS, to=MAX_CONNS, width=6,
+                    textvariable=self._conns_var).grid(row=1, column=1, sticky="w", pady=4)
+
+        ttk.Label(self.window, text=TEXT["settings_concurrent"]).grid(
+            row=2, column=0, sticky="w", padx=10, pady=4)
+        ttk.Spinbox(self.window, from_=MIN_CONCURRENT, to=MAX_CONCURRENT, width=6,
+                    textvariable=self._concurrent_var).grid(row=2, column=1, sticky="w",
+                                                            pady=4)
+
+        ttk.Checkbutton(self.window, text=TEXT["settings_clipboard"],
+                        variable=self._clipboard_var).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=10, pady=4)
+
+        ttk.Label(self.window, text=TEXT["settings_theme"]).grid(
+            row=4, column=0, sticky="w", padx=10, pady=4)
+        theme_labels = [TEXT["settings_theme_light"], TEXT["settings_theme_dark"]]
+        ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
+                     state="readonly", width=12).grid(row=4, column=1, sticky="w", pady=4)
+
+        ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
+            row=5, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+
+        buttons = ttk.Frame(self.window)
+        buttons.grid(row=6, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
+        ttk.Button(buttons, text=TEXT["settings_ok"], command=self._on_ok).grid(
+            row=0, column=0, padx=(0, 6))
+        ttk.Button(buttons, text=TEXT["settings_cancel"], command=self._on_cancel).grid(
+            row=0, column=1)
+
+        self.window.bind("<Return>", lambda _event: self._on_ok())
+        self.window.bind("<Escape>", lambda _event: self._on_cancel())
+        self.window.grab_set()
+
+    # -- actions -----------------------------------------------------------
+
+    def _browse(self) -> None:
+        chosen = filedialog.askdirectory(parent=self.window,
+                                         initialdir=self._folder_var.get() or None)
+        if chosen:
+            self._folder_var.set(chosen)
+
+    def _on_ok(self) -> None:
+        folder = self._folder_var.get().strip()
+        if not folder:
+            self._error_var.set(TEXT["add_error_folder"])
+            return
+        try:
+            conns = int(self._conns_var.get())
+            concurrent = int(self._concurrent_var.get())
+        except ValueError:
+            self._error_var.set(TEXT["settings_bad_number"])
+            return
+        theme = "light" if self._theme_var.get() == TEXT["settings_theme_light"] else "dark"
+        if theme not in THEMES:  # pragma: no cover - combobox is read-only
+            theme = "light"
+        self.result = Settings(
+            default_folder=folder,
+            max_conns=max(MIN_CONNS, min(MAX_CONNS, conns)),
+            max_concurrent=max(MIN_CONCURRENT, min(MAX_CONCURRENT, concurrent)),
+            clipboard_monitor=bool(self._clipboard_var.get()),
+            theme=theme,
+        ).normalized()
+        self._destroy()
+
+    def _on_cancel(self) -> None:
+        self.result = None
+        self._destroy()
+
+    def _destroy(self) -> None:
+        try:
+            self.window.grab_release()
+        except tk.TclError:  # pragma: no cover - window already gone
+            pass
+        self.window.destroy()
+
+
+__all__ = ["SettingsDialog"]

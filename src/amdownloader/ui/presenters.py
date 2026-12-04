@@ -1,0 +1,140 @@
+"""PURE view-model formatting for the GUI (no tkinter import, unit-tested).
+
+Every function takes plain numbers/strings and returns a display string.  Keeping the
+formatting here means the widgets stay dumb and the edge cases (zero, missing size,
+unknown ETA) are testable without a display.
+"""
+
+from __future__ import annotations
+
+import urllib.parse
+from pathlib import Path
+
+from amdownloader.ui.strings import STATE_LABELS
+
+_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+UNKNOWN_SIZE = "?"
+UNKNOWN_ETA = "--"
+UNKNOWN_PERCENT = "--"
+
+
+def format_size(value: float | int | None) -> str:
+    """Render a byte count as ``12.3 MB``; ``None``/negative render as ``?``."""
+    if value is None or value < 0:
+        return UNKNOWN_SIZE
+    amount = float(value)
+    for unit in _UNITS:
+        if amount < 1024.0 or unit == _UNITS[-1]:
+            if unit == "B":
+                return f"{int(amount)} B"
+            return f"{amount:.1f} {unit}"
+        amount /= 1024.0
+    return f"{amount:.1f} {_UNITS[-1]}"  # pragma: no cover - unreachable
+
+
+def format_speed(bytes_per_second: float | None) -> str:
+    """Render throughput as ``1.5 MB/s``."""
+    if bytes_per_second is None or bytes_per_second < 0:
+        return UNKNOWN_SIZE
+    return f"{format_size(bytes_per_second)}/s"
+
+
+def format_eta(seconds: float | None) -> str:
+    """Render seconds remaining as ``2m 14s`` / ``1h 01m`` / ``12s``."""
+    if seconds is None or seconds < 0:
+        return UNKNOWN_ETA
+    total = int(seconds)
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def eta_seconds(downloaded: int, total: int | None, speed: float | None) -> float | None:
+    """Seconds remaining, or ``None`` when it cannot be known yet."""
+    if total is None or speed is None or speed <= 0:
+        return None
+    remaining = total - downloaded
+    if remaining <= 0:
+        return 0.0
+    return remaining / speed
+
+
+def percent_value(downloaded: int, total: int | None) -> float:
+    """Progress in 0..100; 0 when the total length is unknown."""
+    if total is None or total <= 0:
+        return 0.0
+    return max(0.0, min(100.0, downloaded * 100.0 / total))
+
+
+def percent_text(downloaded: int, total: int | None) -> str:
+    """Render the progress column, e.g. ``45.2%``, or ``--`` for unknown length."""
+    if total is None or total <= 0:
+        if total == 0:
+            return "100.0%"
+        return UNKNOWN_PERCENT
+    return f"{percent_value(downloaded, total):.1f}%"
+
+
+def size_pair(downloaded: int, total: int | None) -> str:
+    """Render ``4.5 MB / 10.0 MB`` (or just the downloaded bytes when unknown)."""
+    if total is None or total < 0:
+        return format_size(downloaded)
+    return f"{format_size(downloaded)} / {format_size(total)}"
+
+
+def state_label(state: str) -> str:
+    """Human label for a lifecycle state; unknown states are title-cased."""
+    label = STATE_LABELS.get(state)
+    if label is not None:
+        return label
+    return state.replace("_", " ").strip().title() or "Unknown"
+
+
+def host_label(url: str) -> str:
+    """Host (with port when non-default) for the host column."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return UNKNOWN_SIZE
+    if not parts.hostname:
+        return UNKNOWN_SIZE
+    if parts.port is not None:
+        return f"{parts.hostname}:{parts.port}"
+    return parts.hostname
+
+
+def name_label(path: str, fallback: str = "") -> str:
+    """File name for the name column, with a fallback for an empty path."""
+    try:
+        name = Path(path).name
+    except (TypeError, ValueError):
+        return fallback
+    return name or fallback
+
+
+def status_text(total_speed: float, active: int, total: int) -> str:
+    """Status bar line: aggregate speed, active and total download counts."""
+    return f"{format_speed(total_speed)}  |  {active} active  |  {total} total"
+
+
+__all__ = [
+    "STATE_LABELS",
+    "UNKNOWN_ETA",
+    "UNKNOWN_PERCENT",
+    "UNKNOWN_SIZE",
+    "eta_seconds",
+    "format_eta",
+    "format_size",
+    "format_speed",
+    "host_label",
+    "name_label",
+    "percent_text",
+    "percent_value",
+    "size_pair",
+    "state_label",
+    "status_text",
+]

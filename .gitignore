@@ -9,11 +9,9 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
-# Packaging
+# Packaging output (the .spec files are tracked so builds are reproducible)
 build/
 dist/
-*.spec
-!AMDownloader.spec
 
 # Runtime artifacts
 *.part

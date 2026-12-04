@@ -105,7 +105,8 @@ class DownloadEngineTests(ServerTestCase):
 
     def test_429_dials_down_and_still_completes(self) -> None:
         size = 4 * 1024 * 1024
-        server = self.serve(size=size, seed=11, rate_limit_global=1)
+        server = self.serve(size=size, seed=11, rate_limit_global=1,
+                            per_conn_bps=64 * 1024)
         dest = self.tmp / "limited.bin"
 
         result = run_engine(server.url("/file.bin"), dest, conns=2,

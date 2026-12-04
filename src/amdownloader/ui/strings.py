@@ -1,0 +1,85 @@
+"""Every user-visible string in one place.
+
+The plan requires grep-checkable literals: widgets and dialogs import :data:`TEXT` instead
+of embedding text, so a wording change or a future translation touches exactly one file.
+"""
+
+from __future__ import annotations
+
+TEXT: dict[str, str] = {    # window
+    "app_title": "AM Downloader",
+    # toolbar
+    "toolbar_add": "Add",
+    "toolbar_pause": "Pause",
+    "toolbar_resume": "Resume",
+    "toolbar_remove": "Remove",
+    "toolbar_settings": "Settings",
+    # tree columns
+    "column_name": "Name",
+    "column_size": "Size",
+    "column_progress": "Progress",
+    "column_speed": "Speed",
+    "column_eta": "ETA",
+    "column_state": "State",
+    "column_host": "Host",
+    # details pane
+    "details_title": "Selected download",
+    "details_file": "File:",
+    "details_folder": "Folder:",
+    "details_size": "Size:",
+    "details_progress": "Transferred:",
+    "details_speed": "Speed:",
+    "details_eta": "Time left:",
+    "details_conns": "Connections:",
+    "details_state": "State:",
+    "details_error": "Error:",
+    "details_none": "Select a download to see its details.",
+    # status bar
+    "status_empty": "Ready",
+    # add dialog
+    "add_title": "Add download",
+    "add_url": "URL:",
+    "add_url_hint": "http:// or https://",
+    "add_filename": "File name:",
+    "add_filename_hint": "leave empty to use the server's name",
+    "add_folder": "Folder:",
+    "add_browse": "Browse...",
+    "add_conns": "Connections:",
+    "add_ok": "Add",
+    "add_cancel": "Cancel",
+    "add_error_scheme": "Enter an http:// or https:// URL.",
+    "add_error_host": "The URL has no host.",
+    "add_error_folder": "Choose a folder.",
+    # settings dialog
+    "settings_title": "Settings",
+    "settings_folder": "Default folder:",
+    "settings_conns": "Connections per download:",
+    "settings_concurrent": "Simultaneous downloads:",
+    "settings_clipboard": "Watch the clipboard for URLs",
+    "settings_theme": "Theme:",
+    "settings_theme_light": "Light",
+    "settings_theme_dark": "Dark",
+    "settings_ok": "OK",
+    "settings_cancel": "Cancel",
+    "settings_bad_number": "Enter whole numbers for the limits.",
+    # messages
+    "error_title": "AM Downloader",
+    "status_finished": "Finished: {name}",
+    "status_failed": "Failed: {message}",
+    "open_folder_failed": "Could not open the folder:\n{path}",
+    "add_rejected": "The download was not added:\n{message}",
+    "settings_rejected": "The settings were not saved:\n{message}",
+    # fallbacks
+    "not_available": "--",
+}
+
+#: Human label for every lifecycle state the controller publishes.
+STATE_LABELS: dict[str, str] = {
+    "queued": "Queued",
+    "active": "Downloading",
+    "paused": "Paused",
+    "complete": "Complete",
+    "failed": "Failed",
+    "canceled": "Canceled",
+    "removed": "Removed",
+}
