@@ -1,6 +1,16 @@
 # AM Downloader
 
-AM Downloader is a free, open-source download manager for Windows 10 and 11 that splits one file across several parallel HTTP Range connections, writes the pieces into a single preallocated file, and resumes after a crash.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4.svg)](#download)
+[![Python](https://img.shields.io/badge/python-3.12-3776ab.svg)](https://www.python.org/)
+[![Dependencies](https://img.shields.io/badge/runtime%20dependencies-none-brightgreen.svg)](#why-another-download-manager)
+[![Latest release](https://img.shields.io/github/v/release/arfan499/AM_Downloader?label=download)](https://github.com/arfan499/AM_Downloader/releases/latest)
+
+AM Downloader is a **free, open-source download manager for Windows 10 and 11**. It splits one
+file across several parallel HTTP Range connections, writes the pieces into a single preallocated
+file, and resumes after a crash. It is a no-cost alternative to paid download accelerators such as
+Internet Download Manager (IDM), Free Download Manager and Neat Download Manager: no installer
+required, no ads, no account, no telemetry.
 
 ## Download
 
@@ -161,6 +171,46 @@ python -m unittest discover -s tests -t . -v
 ## Author
 
 Designed and developed by **Arfan Mahmood** (Pakistan) — https://github.com/arfan499
+
+## Frequently asked questions
+
+**Is AM Downloader free?**
+Yes. MIT licensed, free to use, modify and redistribute, including commercially. There is no
+paid tier, no account, no advertising and no telemetry.
+
+**Is it a replacement for Internet Download Manager (IDM)?**
+It covers the same core job — segmented, resumable downloads on Windows — and it is free and open
+source. IDM has years of polish and browser integration; this is a smaller project. It does not
+claim to be faster than IDM: speed depends on whether the server limits bandwidth per connection.
+See "How it gets its speed" above.
+
+**Does it work on Windows 11 and Windows 10?**
+Yes, both, 64-bit. It is a packaged Python application, so it runs on Windows 10 2004 or newer and
+Windows 11 without installing Python.
+
+**Do I need to install anything?**
+No. The portable build is a single `.exe`: run it. The installer adds Start Menu and Desktop
+shortcuts and an uninstall entry if you prefer that.
+
+**Why does Windows SmartScreen warn me?**
+The build is unsigned. A code-signing certificate costs money per year, and this project has none.
+Click **More info → Run anyway**, or build it yourself from source.
+
+**Does it support torrents or magnet links?**
+No. Deliberately out of scope: it keeps the project a neutral download tool with no built-in
+content index. It also does not rip from video sites.
+
+**Why is my download not faster?**
+Open the connection count in Settings. Many servers cap throughput per connection, in which case
+more connections help; others do not, and answer HTTP 429 if you open too many. Leave "Choose
+automatically" ticked and the app measures instead of guessing.
+
+**Can I run it on macOS or Linux?**
+No. The GUI is Windows-specific (tkinter + Win32 registry for the startup entry).
+
+**Does it work from the command line?**
+Yes: `amdl URL -o file.bin --conns 32 --json` prints one JSON object and sets an exit code, for
+scripts and AI agents.
 
 ## Licence
 
