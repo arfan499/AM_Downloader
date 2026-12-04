@@ -2,6 +2,25 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.4.1 — 2026-12-04
+
+### Fixed
+- **Browser hand-off no longer cancels a download that already finished.** The extension POSTs to
+  the app asynchronously, so a small file could complete while the request was in flight; the old
+  code then cancelled and erased the browser copy anyway, leaving *Failed - Canceled* plus a
+  duplicate. It now re-reads the download state and only cancels/erases one that is still running.
+
+### Added
+- GUI integration tests (`tests/gui/test_main_window.py`): a real `Tk` window shows a real
+  download reaching `complete`, the Settings dialog round-trips its fields, the browser API is
+  served through the window, and closing the window releases the API port (checked by a connect
+  attempt, because Windows `SO_REUSEADDR` can bind an in-use port and pass falsely).
+- `scripts/brute_local_api.py`: 300 concurrent mixed requests (valid, bad token, malformed,
+  unknown endpoint) against the hand-off API.
+- `scripts/brute_extension.js`: drives the real `background.js` against mocked Chrome APIs —
+  success, app-offline, non-http URLs, context menu, an already-complete download, and 200
+  concurrent hand-offs.
+
 ## 0.4.0 — 2026-12-04
 
 ### Added

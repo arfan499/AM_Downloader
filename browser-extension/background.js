@@ -38,8 +38,17 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   const result = await send(item.url);
   if (result && result.ok) {
-    try { await chrome.downloads.cancel(item.id); } catch (_) { /* already gone */ }
-    try { await chrome.downloads.erase({ id: item.id }); } catch (_) { /* best effort */ }
+    // The POST is async; a tiny file can finish while it is in flight. Never cancel a download
+    // that already completed, and only erase the browser entry we actually cancelled.
+    let active = true;
+    try {
+      const found = await chrome.downloads.search({ id: item.id });
+      active = !found.length || found[0].state === "in_progress";
+    } catch (_) { active = false; }
+    if (active) {
+      try { await chrome.downloads.cancel(item.id); } catch (_) { /* already gone */ }
+      try { await chrome.downloads.erase({ id: item.id }); } catch (_) { /* best effort */ }
+    }
     badge("✓", "#2f6b4f");
   } else {
     badge("!", "#9b3b34");
