@@ -2,6 +2,20 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.4.0 — 2026-12-04
+
+### Added
+- **Browser hand-off, like IDM.** The app now listens on `127.0.0.1` behind a pairing token and
+  accepts downloads from a Chrome/Edge/Brave extension: right-click *Download with AM Downloader*,
+  or let it take over browser downloads. Settings shows the token and can close the port.
+- `scripts/bump_version.py` so the five copies of the version number cannot drift.
+
+### Notes
+- The extension is unpacked (not in any store) and does not forward cookies, so sites that need a
+  login session will not authenticate in the app. Both limits are documented in
+  `browser-extension/README.md`.
+- Loopback only, token required on every request except `/ping`.
+
 ## 0.3.0 — 2026-12-04
 
 ### Added

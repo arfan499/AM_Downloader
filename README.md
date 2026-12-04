@@ -18,12 +18,13 @@ Latest release: **https://github.com/arfan499/AM_Downloader/releases/latest**
 
 | File | What it is |
 |---|---|
-| [AMDownloader-Setup.exe](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/AMDownloader-Setup.exe) | Installer. Double-click it: Start Menu and Desktop shortcuts, uninstall entry, CLI included. |
-| [AMDownloader-0.3.0-windows-portable.exe](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/AMDownloader-0.3.0-windows-portable.exe) | Portable, single file. Run it from anywhere, including a USB stick. Nothing to install. |
-| [AMDownloader-0.3.0-windows-setup.zip](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/AMDownloader-0.3.0-windows-setup.zip) | Offline/manual install: the app, `install.ps1`, `uninstall.ps1` and `INSTALL.txt`. |
-| [amdl-0.3.0-cli.exe](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/amdl-0.3.0-cli.exe) | Command-line version with JSON output, for scripts and AI agents. |
+| [AMDownloader-Setup.exe](https://github.com/arfan499/AM_Downloader/releases/latest/download/AMDownloader-Setup.exe) | Installer. Double-click it: Start Menu and Desktop shortcuts, uninstall entry, CLI included. |
+| [AMDownloader-portable.exe](https://github.com/arfan499/AM_Downloader/releases/latest/download/AMDownloader-portable.exe) | Portable, single file. Run it from anywhere, including a USB stick. Nothing to install. |
+| [AMDownloader-setup.zip](https://github.com/arfan499/AM_Downloader/releases/latest/download/AMDownloader-setup.zip) | Offline/manual install: the app, `install.ps1`, `uninstall.ps1` and `INSTALL.txt`. |
+| [amdl-cli.exe](https://github.com/arfan499/AM_Downloader/releases/latest/download/amdl-cli.exe) | Command-line version with JSON output, for scripts and AI agents. |
+| [AMDownloader-browser-extension.zip](https://github.com/arfan499/AM_Downloader/releases/latest/download/AMDownloader-browser-extension.zip) | Chrome/Edge/Brave extension for the IDM-style browser hand-off. |
 
-These links are pinned to 0.3.0. Newer releases are listed at the link above.
+These links always point at the newest release, so they are stable; no version number to edit.
 
 **The build is unsigned.** Windows SmartScreen will say "Windows protected your PC" on first run: click **More info** then **Run anyway**. That is a signing-certificate cost, not a virus detection. If you would rather not trust a prebuilt binary, build it from source below — the whole project is MIT licensed.
 
@@ -49,7 +50,7 @@ The executable is not code-signed, so Windows SmartScreen shows "Windows protect
 
 ### Install on Windows (recommended)
 
-Download `AMDownloader-Setup-0.3.0.exe` from the Releases page and double-click it. It installs
+Download `AMDownloader-Setup.exe` from the Releases page and double-click it. It installs
 to `%LOCALAPPDATA%\Programs\AMDownloader`, adds Start Menu and Desktop shortcuts, registers an
 entry under Settings > Apps, and starts the app. No administrator rights, no PowerShell.
 
