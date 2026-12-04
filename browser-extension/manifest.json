@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "AM Downloader bridge",
+  "version": "0.3.0",
+  "description": "Sends downloads to the AM Downloader desktop app instead of the browser.",
+  "permissions": ["downloads", "storage", "contextMenus", "notifications"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "options_page": "options.html",
+  "action": { "default_title": "AM Downloader" },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}

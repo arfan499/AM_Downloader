@@ -17,7 +17,8 @@ from tkinter import messagebox, ttk
 
 from amdownloader.app.controller import STATE_REMOVED, DownloadController, DownloadView
 from amdownloader.app.events import Event, Failed, Finished, LogLine, Progress, StateChanged
-from amdownloader.app.settings import Settings, save_settings
+from amdownloader.app.settings import Settings, ensure_api_token, save_settings
+from amdownloader.app.local_api import LocalApi
 from amdownloader.app.startup import set_enabled as set_start_with_windows
 from amdownloader.ui import presenters
 from amdownloader.ui.add_dialog import AddDialog
@@ -63,6 +64,7 @@ class MainWindow:
         self._message_until = 0.0
         self._clipboard_seen = ""
         self._clipboard_busy = False
+        self._api: LocalApi | None = None
 
         self.root.title(TEXT["app_title"])
         self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
@@ -77,6 +79,7 @@ class MainWindow:
         self._update_details()
         self._update_status()
         self._schedule_refresh()
+        self._start_local_api()
         self._check_updates_on_start()
 
     # -- construction ------------------------------------------------------
@@ -378,6 +381,22 @@ class MainWindow:
         self._update_status()
         self._schedule_refresh()
 
+    def _start_local_api(self) -> None:
+        """Serve the browser extension on 127.0.0.1 when the user has it enabled."""
+        self.settings = ensure_api_token(self.settings)
+        if not self.settings.browser_api:
+            return
+        self._api = LocalApi(self.settings.api_token, on_add=self._api_add,
+                             port=self.settings.api_port)
+        if not self._api.start():
+            self._show_message(TEXT["api_port_busy"].format(port=self.settings.api_port))
+            self._api = None
+
+    def _api_add(self, url: str, filename: str | None, folder: str | None) -> None:
+        """Called from the API thread; the controller queues it, Tk is never touched."""
+        self.controller.add(url, folder=folder or self.settings.default_folder,
+                            filename=filename)
+
     def _check_updates_on_start(self) -> None:
         """One quiet check at launch; never blocks the window and never nags twice."""
         def worker() -> None:
@@ -502,6 +521,10 @@ class MainWindow:
         self.theme = apply_theme(self.root, self.settings.theme)
         self._configure_tags()
         self.controller.apply_settings(self.settings)
+        if self._api is not None:
+            self._api.stop()
+            self._api = None
+        self._start_local_api()
         if not set_start_with_windows(self.settings.start_with_windows):
             # Registry refused (policy, locked hive): do not silently pretend it worked.
             self.settings = replace(self.settings,
@@ -537,6 +560,9 @@ class MainWindow:
             return
         self._closed = True
         self.pump.stop()
+        if self._api is not None:
+            self._api.stop()
+            self._api = None
         if self._refresh_id is not None:
             try:
                 self.root.after_cancel(self._refresh_id)

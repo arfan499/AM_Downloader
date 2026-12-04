@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from amdownloader.util.paths import appdata_dir, default_download_dir
@@ -38,6 +38,10 @@ class Settings:
     start_with_windows: bool = False
     #: Close button minimises to the taskbar and keeps downloads running.
     close_to_tray: bool = True
+    #: Local API for the browser extension.
+    browser_api: bool = True
+    api_port: int = 47823
+    api_token: str = ""
 
     def normalized(self) -> "Settings":
         """Return a copy with every field inside its legal range."""
@@ -52,6 +56,9 @@ class Settings:
             auto_conns=bool(self.auto_conns),
             start_with_windows=bool(self.start_with_windows),
             close_to_tray=bool(self.close_to_tray),
+            browser_api=True if self.browser_api is None else bool(self.browser_api),
+            api_port=_clamp(self.api_port, 1024, 65535, 47823),
+            api_token=str(self.api_token or ""),
         )
 
 
@@ -65,7 +72,6 @@ def _clamp(value: object, low: int, high: int, fallback: int) -> int:
 
 def default_settings() -> Settings:
     return Settings(default_folder=os.fspath(default_download_dir())).normalized()
-
 
 def config_path() -> Path:
     """Return the config file location (the directory is created on demand)."""
@@ -91,6 +97,25 @@ def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
         return Settings(**data).normalized()  # type: ignore[arg-type]
     except TypeError:
         return default_settings()
+
+
+def ensure_api_token(settings: Settings,
+                     path: str | os.PathLike[str] | None = None) -> Settings:
+    """Give the settings a browser token, persisting it the first time.
+
+    The token must survive restarts, otherwise the extension has to be re-paired on every
+    launch.
+    """
+    if settings.api_token:
+        return settings
+    from amdownloader.app.local_api import new_token
+
+    updated = replace(settings, api_token=new_token())
+    try:
+        save_settings(updated, path)
+    except OSError:  # pragma: no cover - read-only profile
+        pass
+    return updated
 
 
 def save_settings(settings: Settings, path: str | os.PathLike[str] | None = None) -> Path:

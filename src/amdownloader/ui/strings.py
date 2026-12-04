@@ -29,6 +29,12 @@ TEXT: dict[str, str] = {    # window
     "update_install": "Download and install",
     "update_check": "Check again",
     "update_confirm": "The app will close, install the update and start again. Continue?",
+    # browser hand-off
+    "settings_browser_api": "Accept downloads from the browser extension",
+    "settings_api_port": "Browser API port:",
+    "settings_api_token": "Pairing token:",
+    "settings_copy": "Copy",
+    "api_port_busy": "Browser API could not start: port {port} is in use.",
     # about window
     "about_title": "About AM Downloader",
     "about_version": "Version {version}",

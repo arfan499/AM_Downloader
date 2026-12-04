@@ -112,6 +112,21 @@ Against servers that do not throttle per connection, extra connections can be ne
 - Ripping from video sites.
 - macOS and Linux.
 
+## Browser integration
+
+The app can accept downloads from Chrome, Edge and Brave, the way IDM does. It listens on
+`127.0.0.1` only and requires a pairing token shown in Settings.
+
+1. AM Downloader → **Settings** → tick *Accept downloads from the browser extension*, copy the token.
+2. `chrome://extensions` → **Developer mode** → **Load unpacked** → select the `browser-extension`
+   folder from this repository.
+3. Extension **Options** → paste the token → **Save**. It reports *Paired with AM Downloader*.
+4. Right-click any link → **Download with AM Downloader**, or let it take over browser downloads.
+
+Details and limits: [`browser-extension/README.md`](browser-extension/README.md). The extension is
+unpacked (not in the Chrome Web Store), Chrome/Edge only, and it does not forward your cookies —
+so sites that require a login session will not authenticate.
+
 ## Command line and automation
 
 `amdl` is the same engine without a window, built for scripts and AI agents. It prints one

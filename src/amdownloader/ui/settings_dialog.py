@@ -49,6 +49,8 @@ class SettingsDialog:
         self._auto_var = tk.BooleanVar(value=settings.auto_conns)
         self._startup_var = tk.BooleanVar(value=settings.start_with_windows)
         self._tray_var = tk.BooleanVar(value=settings.close_to_tray)
+        self._api_var = tk.BooleanVar(value=settings.browser_api)
+        self._token_var = tk.StringVar(value=settings.api_token)
         self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
                                                             TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
@@ -83,23 +85,35 @@ class SettingsDialog:
         ttk.Checkbutton(self.window, text=TEXT["settings_close_to_tray"],
                         variable=self._tray_var).grid(
             row=5, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+        ttk.Checkbutton(self.window, text=TEXT["settings_browser_api"],
+                        variable=self._api_var).grid(
+            row=6, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+
+        ttk.Label(self.window, text=TEXT["settings_api_token"]).grid(
+            row=7, column=0, sticky="w", padx=10, pady=4)
+        token_entry = ttk.Entry(self.window, textvariable=self._token_var, width=40,
+                                state="readonly")
+        token_entry.grid(row=7, column=1, sticky="w", pady=4)
+        ttk.Button(self.window, text=TEXT["settings_copy"],
+                   command=self._copy_token).grid(row=7, column=2, sticky="w",
+                                                  padx=(6, 10), pady=4)
 
         ttk.Label(self.window, text=TEXT["settings_theme"]).grid(
-            row=6, column=0, sticky="w", padx=10, pady=4)
+            row=8, column=0, sticky="w", padx=10, pady=4)
         theme_labels = list(THEME_LABELS.values())
         ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
-                     state="readonly", width=22).grid(row=6, column=1, sticky="w", pady=4)
+                     state="readonly", width=22).grid(row=8, column=1, sticky="w", pady=4)
         ttk.Label(
             self.window,
             text=TEXT["settings_theme_current"].format(
                 mode=resolve_mode(settings.theme).capitalize()),
-        ).grid(row=7, column=1, columnspan=2, sticky="w", padx=(0, 10))
+        ).grid(row=9, column=1, columnspan=2, sticky="w", padx=(0, 10))
 
         ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
-            row=8, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+            row=10, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
 
         buttons = ttk.Frame(self.window)
-        buttons.grid(row=9, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
+        buttons.grid(row=11, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
         ttk.Button(buttons, text=TEXT["settings_ok"], command=self._on_ok).grid(
             row=0, column=0, padx=(0, 6))
         ttk.Button(buttons, text=TEXT["settings_cancel"], command=self._on_cancel).grid(
@@ -116,6 +130,10 @@ class SettingsDialog:
                                          initialdir=self._folder_var.get() or None)
         if chosen:
             self._folder_var.set(chosen)
+
+    def _copy_token(self) -> None:
+        self.window.clipboard_clear()
+        self.window.clipboard_append(self._token_var.get())
 
     def _on_ok(self) -> None:
         folder = self._folder_var.get().strip()
@@ -140,6 +158,8 @@ class SettingsDialog:
             auto_conns=bool(self._auto_var.get()),
             start_with_windows=bool(self._startup_var.get()),
             close_to_tray=bool(self._tray_var.get()),
+            browser_api=bool(self._api_var.get()),
+            api_token=self._token_var.get(),
         ).normalized()
         self._destroy()
 
