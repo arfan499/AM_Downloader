@@ -12,6 +12,7 @@ from tkinter import filedialog, ttk
 
 from amdownloader.app.settings import MAX_CONNS, MIN_CONNS
 from amdownloader.ui.strings import TEXT
+from amdownloader.ui.theme import style_window
 from amdownloader.util.urlutil import split_url
 
 
@@ -22,6 +23,7 @@ class AddDialog:
                  max_conns: int = 8) -> None:
         self.result: dict[str, object] | None = None
         self.window = tk.Toplevel(parent)
+        style_window(self.window)
         self.window.title(TEXT["add_title"])
         self.window.transient(parent)
         self.window.resizable(False, False)

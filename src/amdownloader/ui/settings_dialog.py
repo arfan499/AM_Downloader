@@ -18,6 +18,7 @@ from amdownloader.app.settings import (
     Settings,
 )
 from amdownloader.ui.strings import TEXT
+from amdownloader.ui.theme import style_window
 
 
 class SettingsDialog:
@@ -26,6 +27,7 @@ class SettingsDialog:
     def __init__(self, parent: tk.Misc, settings: Settings) -> None:
         self.result: Settings | None = None
         self.window = tk.Toplevel(parent)
+        style_window(self.window)
         self.window.title(TEXT["settings_title"])
         self.window.transient(parent)
         self.window.resizable(False, False)

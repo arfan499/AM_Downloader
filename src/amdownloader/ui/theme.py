@@ -13,8 +13,7 @@ from dataclasses import dataclass
 from tkinter import font as tkfont
 from tkinter import ttk
 
-PALETTES: dict[str, dict[str, str]] = {
-    "light": {
+PALETTES: dict[str, dict[str, str]] = {    "light": {
         "bg": "#f2f4f7",
         "fg": "#1c2530",
         "field": "#ffffff",
@@ -52,6 +51,9 @@ _FONT_SIZES = {"TkDefaultFont": 10, "TkTextFont": 10, "TkMenuFont": 10,
                "TkHeadingFont": 10, "TkTooltipFont": 10}
 #: Keeps copies of created fonts alive; Tk fonts are garbage collected otherwise.
 _KEPT_FONTS: list[tkfont.Font] = []
+#: Palette of the most recently applied theme, so new windows (dialogs) match it.
+_CURRENT: dict[str, str] = PALETTES["light"]
+_CURRENT_MODE = "light"
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,8 +169,44 @@ def apply_theme(root: tk.Misc, mode: str = "light") -> Theme:
         pass
     style.configure("Progressbar.Horizontal.TProgressbar", background=palette["accent"],
                     troughcolor=palette["field"], bordercolor=palette["border"])
+    global _CURRENT, _CURRENT_MODE
+    _CURRENT = palette
+    _CURRENT_MODE = mode
+    _set_titlebar_dark(root, mode == "dark")
     return Theme(scale=scale, mode=mode, palette=palette, base_font=base_font,
                  heading_font=heading_font)
+
+
+def _set_titlebar_dark(window: tk.Misc, dark: bool) -> None:
+    """Ask DWM for a dark title bar (Windows 10 2004+ / 11); harmless elsewhere.
+
+    The title bar is drawn by Windows, so no ttk style reaches it. Attribute 20 is the
+    documented one; 19 is what 1809-1909 accepted.
+    """
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1 if dark else 0)
+        for attribute in (20, 19):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:  # pragma: no cover - not Windows, or DWM refused
+        pass
+
+
+def style_window(window: tk.Misc) -> None:
+    """Give a plain ``tk.Toplevel`` the current palette's background and title bar.
+
+    ttk widgets take their colours from the global style, but the toplevel itself is a
+    classic tk widget: without this, dialogs stay native-light and their dark ttk children
+    float on a cream background.
+    """
+    try:
+        window.configure(background=_CURRENT["bg"])
+    except tk.TclError:  # pragma: no cover - window already destroyed
+        pass
+    _set_titlebar_dark(window, _CURRENT_MODE == "dark")
 
 
 def tag_colors(mode: str = "light") -> dict[str, str]:
@@ -184,4 +222,4 @@ def tag_colors(mode: str = "light") -> dict[str, str]:
     }
 
 
-__all__ = ["PALETTES", "Theme", "apply_theme", "dpi_scale", "tag_colors"]
+__all__ = ["PALETTES", "Theme", "apply_theme", "dpi_scale", "style_window", "tag_colors"]
