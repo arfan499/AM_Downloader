@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from amdownloader.engine.autotune import STARTING_CONNS, choose_workers
+from amdownloader.engine.autotune import GROWTH_GAIN, STARTING_CONNS, choose_workers
 from amdownloader.engine.errors import (
     PermanentError,
     RangeIgnored,
@@ -345,6 +345,7 @@ class DownloadEngine:
         last_speed_bytes = 0
         last_tune = time.monotonic()
         best_speed = 0.0
+        growth_baseline: float | None = None
         dial_downs_at_tune = scheduler.dial_downs
         speed = 0.0
         try:
@@ -374,11 +375,21 @@ class DownloadEngine:
                 if (self.config.auto_tune and not single_stream
                         and now - last_tune >= TUNE_INTERVAL):
                     best_speed = max(best_speed, speed)
+                    gain = None
+                    if growth_baseline is not None:
+                        gain = speed / growth_baseline if growth_baseline > 0 else None
                     target = choose_workers(
                         current=len(workers), cap=cap, speed=speed, best_speed=best_speed,
-                        rate_limited=scheduler.dial_downs > dial_downs_at_tune)
+                        rate_limited=scheduler.dial_downs > dial_downs_at_tune,
+                        growth_gain=gain)
+                    if gain is not None and gain < GROWTH_GAIN:
+                        # Growth did not pay: stop experimenting above the level that worked.
+                        cap = max(1, target)
+                    growth_baseline = None
                     dial_downs_at_tune = scheduler.dial_downs
                     last_tune = now
+                    if target > len(workers):
+                        growth_baseline = speed if speed > 0 else best_speed
                     if target != len(workers):
                         scheduler.expand(target)
                         while len(workers) < target:
