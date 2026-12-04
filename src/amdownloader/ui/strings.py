@@ -62,6 +62,7 @@ TEXT: dict[str, str] = {    # window
     "settings_theme_light": "Light",
     "settings_theme_dark": "Dark",
     "settings_theme_auto": "Auto (follow Windows)",
+    "settings_theme_current": "Windows is currently set to {mode}",
     "settings_ok": "OK",
     "settings_cancel": "Cancel",
     "settings_bad_number": "Enter whole numbers for the limits.",

@@ -18,7 +18,7 @@ from amdownloader.app.settings import (
     Settings,
 )
 from amdownloader.ui.strings import TEXT
-from amdownloader.ui.theme import style_window
+from amdownloader.ui.theme import resolve_mode, style_window
 
 #: Combobox label -> settings value.  "Auto" means "follow the Windows app theme".
 THEME_LABELS = {
@@ -81,6 +81,11 @@ class SettingsDialog:
         theme_labels = list(THEME_LABELS.values())
         ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
                      state="readonly", width=22).grid(row=4, column=1, sticky="w", pady=4)
+        ttk.Label(
+            self.window,
+            text=TEXT["settings_theme_current"].format(
+                mode=resolve_mode(settings.theme).capitalize()),
+        ).grid(row=5, column=1, columnspan=2, sticky="w", padx=(0, 10))
 
         ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
             row=5, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
