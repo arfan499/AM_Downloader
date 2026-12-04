@@ -19,7 +19,7 @@ NAMES = [
     "amdl-cli.exe",
     "AMDownloader-browser-extension.zip",
 ]
-TAG = "v0.4.2"
+TAG = ""
 
 
 def token() -> str:
@@ -29,8 +29,11 @@ def token() -> str:
     return [ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("password=")][0]
 
 
+endpoint = (f"https://api.github.com/repos/arfan499/AM_Downloader/releases/tags/{TAG}"
+            if TAG else
+            "https://api.github.com/repos/arfan499/AM_Downloader/releases/latest")
 req = urllib.request.Request(
-    f"https://api.github.com/repos/arfan499/AM_Downloader/releases/tags/{TAG}",
+    endpoint,
     headers={"Authorization": f"Bearer {token()}", "User-Agent": "amdl"})
 release = json.loads(urllib.request.urlopen(req, timeout=60).read())
 remote = {a["name"]: a["size"] for a in release["assets"]}
