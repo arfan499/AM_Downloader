@@ -2,6 +2,21 @@
 
 AM Downloader is a free, open-source download manager for Windows 10 and 11 that splits one file across several parallel HTTP Range connections, writes the pieces into a single preallocated file, and resumes after a crash.
 
+## Download
+
+Latest release: **https://github.com/arfan499/AM_Downloader/releases/latest**
+
+| File | What it is |
+|---|---|
+| [AMDownloader-Setup.exe](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/AMDownloader-Setup.exe) | Installer. Double-click it: Start Menu and Desktop shortcuts, uninstall entry, CLI included. |
+| [AMDownloader-0.3.0-windows-portable.exe](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/AMDownloader-0.3.0-windows-portable.exe) | Portable, single file. Run it from anywhere, including a USB stick. Nothing to install. |
+| [AMDownloader-0.3.0-windows-setup.zip](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/AMDownloader-0.3.0-windows-setup.zip) | Offline/manual install: the app, `install.ps1`, `uninstall.ps1` and `INSTALL.txt`. |
+| [amdl-0.3.0-cli.exe](https://github.com/arfan499/AM_Downloader/releases/download/v0.3.0/amdl-0.3.0-cli.exe) | Command-line version with JSON output, for scripts and AI agents. |
+
+These links are pinned to 0.3.0. Newer releases are listed at the link above.
+
+**The build is unsigned.** Windows SmartScreen will say "Windows protected your PC" on first run: click **More info** then **Run anyway**. That is a signing-certificate cost, not a virus detection. If you would rather not trust a prebuilt binary, build it from source below — the whole project is MIT licensed.
+
 ## Why another download manager
 
 - Many servers limit throughput per connection. A single stream leaves bandwidth unused; parallel Range requests use more of it.
