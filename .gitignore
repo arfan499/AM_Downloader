@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging
+build/
+dist/
+*.spec
+!AMDownloader.spec
+
+# Runtime artifacts
+*.part
+*.part.meta
+*.amdl-part
+*.amdl-state
+*.tmp
+downloads/
+.amdownloader/
+state.db
+state.db-journal
+
+# Test fixtures are part of the repo
+!tests/fixtures/testcert.pem
+!tests/fixtures/*.bin
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# Never commit secrets or captured content
+.env
+*.pem
+*.pfx
+cookies.txt

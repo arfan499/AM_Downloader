@@ -1,0 +1,192 @@
+"""Probe a URL and turn its headers into a :class:`DownloadPlan`.
+
+Strategy (plan A7): ``HEAD`` first.  If the method is rejected or the length is missing,
+retry with ``GET`` + ``Range: bytes=0-0``.  A ``206`` proves range support even when the
+server omitted ``Accept-Ranges``; a ``200`` proves the server ignores ranges and the
+engine must use a single stream.  Probe bodies are never downloaded.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+
+from amdownloader.engine.errors import AuthError, PermanentError, RateLimited, TransientError
+from amdownloader.engine.httpc import DEFAULT_TIMEOUT, HttpConnection, Response
+from amdownloader.engine.retry import parse_retry_after
+from amdownloader.fs.naming import (
+    filename_from_content_disposition,
+    sanitize_filename,
+)
+from amdownloader.util.urlutil import split_url, url_filename
+
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)", re.IGNORECASE)
+_HEAD_UNSUPPORTED = frozenset({405, 501})
+
+DEFAULT_FILENAME = "download"
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadPlan:
+    """What the engine needs to know before writing bytes."""
+
+    size: int | None
+    ranges_ok: bool
+    etag: str | None
+    last_modified: str | None
+    filename: str
+    final_url: str
+    content_type: str | None = None
+    # False when a redirect left the original origin; callers must then drop the user's
+    # ``Authorization``/``Cookie`` before talking to ``final_url``.
+    credentials_allowed: bool = True
+
+    @property
+    def validator(self) -> str | None:
+        """The strong validator to send in ``If-Range`` (ETag wins over Last-Modified)."""
+        return self.etag or self.last_modified
+
+
+def _parse_content_range(value: str | None) -> tuple[int | None, int | None, int | None]:
+    """Return ``(start, end, total)`` from a ``Content-Range`` header; ``None`` per field."""
+    if not value:
+        return (None, None, None)
+    match = _CONTENT_RANGE_RE.search(value)
+    if not match:
+        return (None, None, None)
+    start = int(match.group(1)) if match.group(1) is not None else None
+    end = int(match.group(2)) if match.group(2) is not None else None
+    total = int(match.group(3)) if match.group(3) != "*" else None
+    return (start, end, total)
+
+
+def _status_error(response: Response) -> Exception:
+    retry_after = parse_retry_after(response.header("Retry-After"))
+    if response.status in (401, 403):
+        return AuthError(f"HTTP {response.status} {response.reason} for {response.url}")
+    if response.status == 429:
+        return RateLimited(
+            f"HTTP 429 for {response.url}", retry_after=retry_after, status=429)
+    if response.status >= 500:
+        return TransientError(f"HTTP {response.status} {response.reason} for {response.url}")
+    return PermanentError(f"HTTP {response.status} {response.reason} for {response.url}")
+
+
+def _header(response: Response, name: str) -> str | None:
+    return response.header(name)
+
+
+def _accept_ranges(value: str | None) -> bool:
+    return bool(value) and "bytes" in value.lower()
+
+
+def _plan_from_headers(response: Response, final_url: str, size: int | None,
+                       ranges_ok: bool) -> DownloadPlan:
+    disposition = _header(response, "Content-Disposition")
+    name = filename_from_content_disposition(disposition) if disposition else None
+    if not name:
+        name = url_filename(final_url)
+    return DownloadPlan(
+        size=size,
+        ranges_ok=ranges_ok,
+        etag=_header(response, "ETag"),
+        last_modified=_header(response, "Last-Modified"),
+        filename=sanitize_filename(name),
+        final_url=final_url,
+        content_type=_header(response, "Content-Type"),
+    )
+
+
+def _probe_head(connection: HttpConnection, url: str,
+                headers: Mapping[str, str] | None,
+                auth: tuple[str, str] | None) -> DownloadPlan | None:
+    """``HEAD`` probe; ``None`` means "fall back to the ranged GET probe"."""
+    try:
+        response = connection.request("HEAD", url, headers=headers, auth=auth)
+    except TransientError:
+        return None
+    try:
+        if response.status in _HEAD_UNSUPPORTED:
+            return None
+        if response.status != 200:
+            raise _status_error(response)
+        length_header = response.header("Content-Length")
+        try:
+            size: int | None = int(length_header) if length_header is not None else None
+        except ValueError:
+            size = None
+        if size is None:
+            return None
+        ranges_ok = _accept_ranges(response.header("Accept-Ranges"))
+        plan = _plan_from_headers(response, response.url, size, ranges_ok)
+        if ranges_ok:
+            return plan
+        # Advertises no ranges: the ranged GET probe decides whether it is telling the truth.
+        return None
+    finally:
+        response.close()
+
+
+def _probe_get(connection: HttpConnection, url: str,
+               headers: Mapping[str, str] | None,
+               auth: tuple[str, str] | None) -> DownloadPlan:
+    request_headers = dict(headers or {})
+    request_headers["Range"] = "bytes=0-0"
+    response = connection.request("GET", url, headers=request_headers, auth=auth)
+    try:
+        if response.status == 206:
+            start, end, total = _parse_content_range(response.header("Content-Range"))
+            if total is None:
+                length = response.header("Content-Length")
+                total = int(length) if length and length.isdigit() else None
+            return _plan_from_headers(response, response.url, total, True)
+        if response.status == 200:
+            length_header = response.header("Content-Length")
+            try:
+                size = int(length_header) if length_header is not None else None
+            except ValueError:
+                size = None
+            return _plan_from_headers(response, response.url, size, False)
+        if response.status == 416:
+            _, _, total = _parse_content_range(response.header("Content-Range"))
+            return _plan_from_headers(response, response.url, total or 0, False)
+        raise _status_error(response)
+    finally:
+        response.close()
+
+
+def probe(url: str, headers: Mapping[str, str] | None = None,
+          auth: tuple[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT,
+          user_agent: str | None = None,
+          environ: Mapping[str, str] | None = None) -> DownloadPlan:
+    """Probe *url* and return a :class:`DownloadPlan`.
+
+    A ``HEAD`` supplies metadata, then a ``GET`` with ``Range: bytes=0-0`` *always*
+    confirms range support.  Trusting ``Accept-Ranges`` alone lets a lying server send us
+    a 200 mid-download, which is indistinguishable from a validator change.
+
+    Raises :class:`AuthError`, :class:`PermanentError`, :class:`TransientError` or
+    :class:`RateLimited` for non-success responses.
+    """
+    connection = HttpConnection(timeout=timeout, environ=environ)
+    try:
+        head_plan = _probe_head(connection, url, headers, auth)
+        get_plan = _probe_get(connection, url, headers, auth)
+    finally:
+        connection.close()
+    if head_plan is not None and get_plan.size is None:
+        get_plan = DownloadPlan(
+            size=head_plan.size,
+            ranges_ok=get_plan.ranges_ok,
+            etag=get_plan.etag or head_plan.etag,
+            last_modified=get_plan.last_modified or head_plan.last_modified,
+            filename=get_plan.filename,
+            final_url=get_plan.final_url,
+            content_type=get_plan.content_type or head_plan.content_type,
+        )
+    same_origin = split_url(url).origin == split_url(get_plan.final_url).origin
+    return replace(get_plan, credentials_allowed=same_origin)
+
+
+__all__ = ["DEFAULT_FILENAME", "DownloadPlan", "probe"]

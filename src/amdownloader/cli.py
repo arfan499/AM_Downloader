@@ -1,0 +1,247 @@
+"""Command-line downloader: the M1/M2 diagnostic front end.
+
+    python -m amdownloader.cli URL -o out.bin --conns 4
+
+Prints live progress on one line and, on success, the SHA-256 of the finished file.
+``--resume`` continues a paused/crashed download recorded in the state database.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+from amdownloader.engine.download import (
+    DownloadEngine,
+    DownloadResult,
+    EngineConfig,
+    EngineProgress,
+)
+from amdownloader.engine.errors import DownloadError
+from amdownloader.engine.planner import probe
+from amdownloader.engine.segmenter import SegmentTask
+from amdownloader.store.db import Database
+from amdownloader.store.repository import (
+    DownloadRecord,
+    DownloadRepository,
+    SegmentRecord,
+    download_id_for,
+)
+from amdownloader.util.paths import resolve_output, state_db_path
+from amdownloader.util.units import format_bytes, format_duration, format_progress, format_speed
+
+
+class RepositoryProgressStore:
+    """Engine progress store backed by the SQLite repository (engine thread only)."""
+
+    def __init__(self, repository: DownloadRepository, download_id: str) -> None:
+        self.repository = repository
+        self.download_id = download_id
+
+    def save(self, tasks: Sequence[SegmentTask], total_bytes: int) -> None:
+        records = [SegmentRecord(idx=task.idx, start=task.start, end=task.end,
+                                 pos=int(task.pos), done=bool(task.done))
+                   for task in tasks]
+        self.repository.save_progress(self.download_id, records, total_bytes)
+
+
+def _parse_size(text: str) -> int:
+    suffixes = {"k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+    value = text.strip().lower()
+    if value and value[-1] in suffixes:
+        return int(float(value[:-1]) * suffixes[value[-1]])
+    return int(float(value))
+
+
+def _parse_headers(values: Sequence[str]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for value in values:
+        key, sep, header_value = value.partition(":")
+        if not sep or not key.strip():
+            raise SystemExit(f"bad --header {value!r}; expected 'Name: value'")
+        headers[key.strip()] = header_value.strip()
+    return headers
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="amdownloader.cli", description="AM Downloader command-line engine")
+    parser.add_argument("url", help="http(s) URL to download")
+    parser.add_argument("-o", "--output", default=".",
+                        help="destination file, or a directory (default: .)")
+    parser.add_argument("--conns", type=int, default=8,
+                        help="maximum parallel connections (1-64, default 8)")
+    parser.add_argument("--resume", action="store_true",
+                        help="resume the recorded download for this URL+destination")
+    parser.add_argument("--restart", action="store_true",
+                        help="ignore recorded progress and start from zero")
+    parser.add_argument("--db", default=None, help="state database path")
+    parser.add_argument("--header", action="append", default=[],
+                        metavar="NAME:VALUE", help="extra request header (repeatable)")
+    parser.add_argument("--auth", default=None, metavar="USER:PASS",
+                        help="HTTP Basic credentials")
+    parser.add_argument("--rate-limit", default=None, metavar="BYTES/S",
+                        help="global rate limit, e.g. 2M")
+    parser.add_argument("--timeout", type=float, default=30.0,
+                        help="socket timeout in seconds (default 30)")
+    parser.add_argument("--min-segment-mb", type=float, default=2.0,
+                        help="minimum segment size in MiB (default 2)")
+    parser.add_argument("--quiet", action="store_true", help="only print the final line")
+    return parser
+
+
+def _print_progress(progress: EngineProgress, quiet: bool, last: list[float]) -> None:
+    if quiet:
+        return
+    now = time.monotonic()
+    if now - last[0] < 0.2:
+        return
+    last[0] = now
+    speed = progress.speed
+    total = progress.total
+    downloaded = progress.downloaded
+    eta = None
+    if total is not None and speed > 1024:
+        eta = max(0.0, (total - downloaded) / speed)
+    sys.stdout.write(
+        "\r" + format_progress(downloaded, total)
+        + f"  {format_speed(speed)}  ETA {format_duration(eta)}"
+        + f"  {progress.active_workers} conns"
+        + " " * 8)
+    sys.stdout.flush()
+
+
+def _load_resume_tasks(repository: DownloadRepository,
+                       download_id: str) -> list[SegmentTask]:
+    records = repository.reconcile_segments(download_id)
+    return [SegmentTask(idx=rec.idx, start=rec.start, end=rec.end, pos=rec.pos,
+                        done=rec.done) for rec in records]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if not 1 <= args.conns <= 64:
+        print("--conns must be between 1 and 64", file=sys.stderr)
+        return 2
+    try:
+        headers = _parse_headers(args.header)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    auth = None
+    if args.auth:
+        user, _, password = args.auth.partition(":")
+        auth = (user, password)
+    rate_limit = _parse_size(args.rate_limit) if args.rate_limit else None
+
+    db = Database(args.db or os.fspath(state_db_path()))
+    repository = DownloadRepository(db)
+    try:
+        repository.recover()
+
+        plan = probe(args.url, headers=headers, auth=auth, timeout=args.timeout)
+        dest = resolve_output(args.output, plan.filename)
+        download_id = download_id_for(args.url, dest)
+        existing = repository.get_download(download_id)
+        if existing is None and args.resume:
+            existing = repository.find_download(args.url, dest)
+
+        resume_tasks: list[SegmentTask] | None = None
+        expected_etag = None
+        expected_size = None
+        part_path = Path(str(dest) + ".amdl-part")
+        if existing is not None and args.resume and not args.restart:
+            resume_tasks = _load_resume_tasks(repository, existing.id)
+            if resume_tasks:
+                part_ok = (part_path.exists()
+                           and plan.size is not None
+                           and part_path.stat().st_size == plan.size)
+                if not part_ok:
+                    print("part file missing or wrong size; restarting from byte 0",
+                          file=sys.stderr)
+                    resume_tasks = None
+            expected_etag = existing.etag
+            expected_size = existing.size
+            download_id = existing.id
+            if resume_tasks and plan.etag is not None and existing.etag is not None \
+                    and plan.etag != existing.etag:
+                print("resource changed (ETag differs); restarting from byte 0",
+                      file=sys.stderr)
+                resume_tasks = None
+
+        if resume_tasks is None:
+            try:
+                part_path.unlink()
+            except FileNotFoundError:
+                pass
+
+        record = DownloadRecord(
+            id=download_id, url=args.url, final_path=os.fspath(dest),
+            part_path=os.fspath(dest) + ".amdl-part", size=plan.size,
+            etag=plan.etag, last_modified=plan.last_modified,
+            content_type=plan.content_type, state="active", conns=args.conns)
+        repository.upsert_download(record)
+        if resume_tasks is None:
+            repository.save_segments(download_id, [])
+
+        store = RepositoryProgressStore(repository, download_id)
+        config = EngineConfig(
+            url=args.url, dest=dest, conns=args.conns, headers=headers, auth=auth,
+            rate_limit=rate_limit, timeout=args.timeout,
+            min_segment_bytes=int(args.min_segment_mb * 1024 * 1024))
+        engine = DownloadEngine(
+            config, plan=plan, resume_tasks=resume_tasks,
+            expected_etag=expected_etag if resume_tasks is not None else None,
+            expected_size=expected_size if resume_tasks is not None else None,
+            progress_store=store)
+
+        last = [0.0]
+
+        def callback(progress: EngineProgress) -> None:
+            _print_progress(progress, args.quiet, last)
+
+        engine.progress_callback = callback
+        try:
+            result: DownloadResult = engine.run()
+        except KeyboardInterrupt:
+            engine.request_stop()
+            repository.update_state(download_id, "paused")
+            if not args.quiet:
+                sys.stdout.write("\n")
+            print("paused", file=sys.stderr)
+            return 130
+        except (DownloadError, OSError) as exc:
+            repository.update_state(download_id, "failed", str(exc))
+            if not args.quiet:
+                sys.stdout.write("\n")
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+        if not result.complete:
+            repository.update_state(download_id, "paused")
+            if not args.quiet:
+                sys.stdout.write("\n")
+            print(f"paused after {format_bytes(result.fetched_bytes)}", file=sys.stderr)
+            return 130
+
+        repository.update_state(download_id, "complete")
+        if not args.quiet:
+            sys.stdout.write("\n")
+        print(f"SHA-256: {result.sha256}")
+        print(f"Path: {result.path}")
+        print(f"Bytes: {result.size}")
+        if not args.quiet:
+            print(f"Elapsed: {result.elapsed:.2f}s  fetched: "
+                  f"{format_bytes(result.fetched_bytes)}  "
+                  f"connections: {config.conns}  restarts: {result.restarts}")
+        return 0
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
