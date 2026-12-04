@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AM Downloader — free open-source download manager for Windows</title>
+<meta name="description" content="AM Downloader is a free, open-source download manager for Windows 10 and 11. Splits files across parallel connections, resumes after crashes, needs no installer. An IDM alternative with no ads and no telemetry.">
+<meta name="keywords" content="download manager, download manager for windows, free download manager, IDM alternative, download accelerator, resumable downloads, open source downloader, portable download manager, Windows 11">
+<link rel="canonical" href="https://arfan499.github.io/AM_Downloader/">
+<meta property="og:type" content="software">
+<meta property="og:title" content="AM Downloader — free download manager for Windows">
+<meta property="og:description" content="Free, open-source download manager for Windows 10/11. Parallel connections, crash-safe resume, no installer, no ads.">
+<meta property="og:url" content="https://arfan499.github.io/AM_Downloader/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "AM Downloader",
+  "operatingSystem": "Windows 10, Windows 11",
+  "applicationCategory": "UtilitiesApplication",
+  "softwareVersion": "0.3.0",
+  "license": "https://opensource.org/licenses/MIT",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "downloadUrl": "https://github.com/arfan499/AM_Downloader/releases/latest",
+  "author": { "@type": "Person", "name": "Arfan Mahmood" },
+  "description": "Free open-source download manager for Windows with parallel HTTP Range connections, crash-safe resume and a portable single-file build."
+}
+</script>
+<style>
+  :root { --bg:#22262b; --panel:#2b3037; --fg:#d6dce3; --muted:#98a2ae; --accent:#7a9cbe; --border:#39404a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.65 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 56px 24px 72px; }
+  h1 { font-size: 2.4rem; margin: 0 0 6px; letter-spacing: -0.5px; }
+  .tag { color: var(--muted); margin: 0 0 32px; font-size: 1.05rem; }
+  h2 { font-size: 1.15rem; margin: 40px 0 12px; }
+  p { margin: 0 0 14px; }
+  ul { padding-left: 20px; margin: 0 0 16px; }
+  li { margin-bottom: 6px; }
+  .buttons { display:flex; flex-wrap:wrap; gap:12px; margin: 8px 0 28px; }
+  a.btn { display:inline-block; padding:12px 20px; border-radius:8px; text-decoration:none; font-weight:600; }
+  a.primary { background: var(--accent); color:#14181d; }
+  a.secondary { background: var(--panel); color: var(--fg); border:1px solid var(--border); }
+  code { background: var(--panel); padding:2px 6px; border-radius:4px; font-size:0.9em; }
+  .note { background: var(--panel); border-left:3px solid var(--accent); padding:14px 16px; border-radius:6px; }
+  footer { margin-top:48px; color:var(--muted); font-size:0.9rem; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>AM Downloader</h1>
+  <p class="tag">Free, open-source download manager for Windows 10 and 11.</p>
+
+  <div class="buttons">
+    <a class="btn primary" href="https://github.com/arfan499/AM_Downloader/releases/latest">Download for Windows</a>
+    <a class="btn secondary" href="https://github.com/arfan499/AM_Downloader">Source on GitHub</a>
+  </div>
+
+  <p>AM Downloader splits a single file across several parallel HTTP Range connections, writes
+  them into one preallocated file, and resumes exactly where it stopped after a crash. It is a
+  no-cost alternative to paid download accelerators such as Internet Download Manager (IDM):
+  no installer required, no ads, no account, no telemetry, and nothing to install to get it
+  running.</p>
+
+  <h2>Why people use it</h2>
+  <ul>
+    <li><strong>Free and open source.</strong> MIT licensed. Use it, fork it, ship it.</li>
+    <li><strong>Parallel segmented downloads.</strong> Up to 999 connections per file, tuned
+        automatically from the speed you actually get.</li>
+    <li><strong>Crash-safe resume.</strong> Progress lives in SQLite; a changed remote file
+        restarts cleanly instead of producing a corrupt download.</li>
+    <li><strong>Portable.</strong> One .exe. No installer, no administrator rights.</li>
+    <li><strong>No dependencies.</strong> Built on the Python standard library and tkinter.</li>
+    <li><strong>Command line too.</strong> <code>amdl URL -o file.bin --json</code> for scripts.</li>
+  </ul>
+
+  <h2>How it gets its speed</h2>
+  <p>Many servers cap bandwidth per connection, so one stream leaves the line idle. Splitting the
+  file into ranges uses more of it. Against a server throttled to 1.64 MB/s per connection,
+  throughput measured 1.57 / 6.27 / 12.72 / 25.28 MB/s at 1 / 4 / 8 / 16 connections. Servers that
+  do not throttle per connection see less benefit, and some answer HTTP 429 if you open too many,
+  so the app measures and adjusts rather than guessing.</p>
+
+  <h2>What it does not do</h2>
+  <p>No torrents, no magnet links, no video-site ripping. Windows only. The build is unsigned, so
+  Windows SmartScreen warns once on first run: <strong>More info → Run anyway</strong>. That is a
+  signing-certificate cost, not a virus detection — and the full source is available if you would
+  rather build it yourself.</p>
+
+  <div class="note">
+    <strong>Getting started:</strong> download the portable .exe, run it, paste a link, choose a
+    folder. The window can be closed to the taskbar and downloads keep running.
+  </div>
+
+  <h2>Requirements</h2>
+  <p>Windows 10 (2004 or newer) or Windows 11, 64-bit. The packaged build includes Python; you do
+  not need to install anything.</p>
+
+  <footer>
+    <p>Made by <a href="https://github.com/arfan499">Arfan Mahmood</a> (Pakistan).
+    MIT licensed. <a href="https://github.com/arfan499/AM_Downloader/blob/main/CHANGELOG.md">Changelog</a>.</p>
+  </footer>
+</main>
+</body>
+</html>
