@@ -40,3 +40,8 @@ desktop.ini
 *.pem
 *.pfx
 cookies.txt
+
+# Local agent memory and instructions - never published
+.opencode/
+AGENTS.md
+
