@@ -22,6 +22,22 @@ AM Downloader is a free, open-source download manager for Windows 10 and 11 that
 
 The executable is not code-signed, so Windows SmartScreen shows "Windows protected your PC" the first time you run it. This is a signing cost, not a detection. To continue, click **More info**, then **Run anyway**. If you would rather not trust a prebuilt binary, build it yourself with the steps below.
 
+### Install on Windows (recommended)
+
+From a clone of this repo, after building (see below):
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\install.ps1
+```
+
+That copies the app to `%LOCALAPPDATA%\Programs\AMDownloader`, adds Start Menu and Desktop shortcuts, and registers an entry under Settings > Apps > Installed apps, so it uninstalls like any other program. No administrator rights are needed. Add `-NoDesktopShortcut` to skip the desktop icon.
+
+To remove it: Settings > Apps > Installed apps > AM Downloader. Your settings in `%LOCALAPPDATA%\AMDownloader` are kept unless you run `uninstall.ps1 -RemoveSettings`.
+
+### Portable use
+
+The single-file build needs no installation at all: run `AMDownloader-portable.exe` from anywhere, including a USB stick.
+
 ### Build from source
 
 ```
