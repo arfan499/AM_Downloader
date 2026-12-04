@@ -23,7 +23,7 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/arfan499/am-downloader"
+Homepage = "https://github.com/arfan499/AM_Downloader"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

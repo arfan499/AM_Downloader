@@ -25,8 +25,8 @@ The executable is not code-signed, so Windows SmartScreen shows "Windows protect
 ### Build from source
 
 ```
-git clone https://github.com/arfan499/am-downloader.git
-cd am-downloader
+git clone https://github.com/arfan499/AM_Downloader.git
+cd AM_Downloader
 python -m venv .venv
 .venv\Scripts\pip install pyinstaller
 set PYTHONPATH=src
