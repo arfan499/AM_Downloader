@@ -78,6 +78,8 @@ class ServerConfig:
     etag: str | None = '"v1"'
     honor_if_range: bool = True
     rate_limit_global: int | None = None
+    fail_429_count: int = 0
+    fail_429_ranges: int = 0
     chunked: bool = False
     lie_offset: int = 0
     truncate_ratio: float = 1.0
@@ -109,6 +111,8 @@ class TestHTTPServer(ThreadingHTTPServer):
         self.bytes_served = 0
         self.requests = 0
         self.status_counts: dict[int, int] = {}
+        self.fail_429_budget = config.fail_429_count
+        self.fail_429_range_budget = config.fail_429_ranges
         self.request_log: list[RequestLogEntry] = []
         self.active_requests = 0
         self.max_active_requests = 0
@@ -157,6 +161,9 @@ class TestHTTPServer(ThreadingHTTPServer):
         with self.lock:
             self.active_requests += 1
             self.max_active_requests = max(self.max_active_requests, self.active_requests)
+            if self.fail_429_budget > 0:
+                self.fail_429_budget -= 1
+                return False
             limit = self.config.rate_limit_global
             return limit is None or self.active_requests <= limit
 
@@ -200,6 +207,17 @@ class TestRequestHandler(BaseHTTPRequestHandler):
                 server.note_status(401)
                 self._send_simple(401, {"WWW-Authenticate": 'Basic realm="test"'},
                                   b"authentication required\n")
+                return
+
+        range_header_value = self.headers.get("Range")
+        if range_header_value is not None and range_header_value.strip() != "bytes=0-0":
+            with server.lock:
+                take_range_429 = server.fail_429_range_budget > 0
+                if take_range_429:
+                    server.fail_429_range_budget -= 1
+            if take_range_429:
+                server.note_status(429)
+                self._send_simple(429, {"Retry-After": "0"}, b"too many requests\n")
                 return
 
         if not server.begin_concurrent():
@@ -520,6 +538,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-etag", action="store_true")
     parser.add_argument("--honor-if-range", action="store_true", default=True)
     parser.add_argument("--rate-limit-global", type=int, default=None)
+    parser.add_argument("--fail-429", type=int, default=0,
+                        help="answer the first N requests with HTTP 429 (deterministic)")
+    parser.add_argument("--fail-429-ranges", type=int, default=0,
+                        help="answer the first N ranged GETs with HTTP 429")
     parser.add_argument("--chunked", action="store_true")
     parser.add_argument("--lie-offset", type=int, default=0)
     parser.add_argument("--truncate-ratio", type=float, default=1.0)
@@ -543,8 +565,9 @@ def main(argv: list[str] | None = None) -> int:
         redirects=args.redirect, auth=auth,
         etag=None if args.no_etag else args.etag,
         honor_if_range=args.honor_if_range,
-        rate_limit_global=args.rate_limit_global, chunked=args.chunked,
-        lie_offset=args.lie_offset, truncate_ratio=args.truncate_ratio,
+        rate_limit_global=args.rate_limit_global, fail_429_count=args.fail_429,
+        fail_429_ranges=args.fail_429_ranges,
+        chunked=args.chunked, lie_offset=args.lie_offset, truncate_ratio=args.truncate_ratio,
         lie_encoding=args.lie_encoding, redirect_to=args.redirect_to)
     runner = start_server(config, host=args.host, port=args.port)
     print(f"payload : {size} bytes")

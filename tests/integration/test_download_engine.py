@@ -103,10 +103,25 @@ class DownloadEngineTests(ServerTestCase):
         self.assertEqual(result.restarts, 1)
         self.assertEqual(dest.read_bytes(), server.payload)
 
+    def test_429_on_the_probe_is_retried_not_fatal(self) -> None:
+        # Regression: a host that throttles the very first request used to kill the download
+        # outright, because probe() had no retry and RateLimited escaped to the caller.
+        size = 256 * 1024
+        server = self.serve(size=size, seed=3, fail_429_count=1)
+        dest = self.tmp / "probe-limited.bin"
+
+        result = run_engine(server.url("/file.bin"), dest, conns=1)
+
+        self.assertTrue(result.complete)
+        self.assertEqual(dest.read_bytes(), server.payload)
+        self.assertGreaterEqual(server.status_counts.get(429, 0), 1)
+
     def test_429_dials_down_and_still_completes(self) -> None:
         size = 4 * 1024 * 1024
-        server = self.serve(size=size, seed=11, rate_limit_global=1,
-                            per_conn_bps=64 * 1024)
+        # Deterministic: the server answers the first two *ranged* requests with 429 regardless
+        # of timing, so the test never depends on two sockets happening to overlap. The probe
+        # (HEAD) is unaffected, so the download starts normally and the workers hit the limit.
+        server = self.serve(size=size, seed=11, fail_429_ranges=2)
         dest = self.tmp / "limited.bin"
 
         result = run_engine(server.url("/file.bin"), dest, conns=2,

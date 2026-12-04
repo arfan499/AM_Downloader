@@ -9,12 +9,13 @@ engine must use a single stream.  Probe bodies are never downloaded.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from amdownloader.engine.errors import AuthError, PermanentError, RateLimited, TransientError
 from amdownloader.engine.httpc import DEFAULT_TIMEOUT, HttpConnection, Response
-from amdownloader.engine.retry import parse_retry_after
+from amdownloader.engine.retry import compute_delay, parse_retry_after
 from amdownloader.fs.naming import (
     filename_from_content_disposition,
     sanitize_filename,
@@ -25,6 +26,8 @@ _CONTENT_RANGE_RE = re.compile(r"bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)", re.IGNORE
 _HEAD_UNSUPPORTED = frozenset({405, 501})
 
 DEFAULT_FILENAME = "download"
+MAX_PROBE_ATTEMPTS = 4
+PROBE_RETRY_CAP = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,8 +174,35 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
     """
     connection = HttpConnection(timeout=timeout, environ=environ)
     try:
-        head_plan = _probe_head(connection, url, headers, auth)
-        get_plan = _probe_get(connection, url, headers, auth)
+        head_plan: DownloadPlan | None = None
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                head_plan = _probe_head(connection, url, headers, auth)
+                break
+            except RateLimited as exc:
+                # A host that throttles the very first request must not fail the download:
+                # honour Retry-After, back off, and try again a bounded number of times.
+                if attempt >= MAX_PROBE_ATTEMPTS:
+                    raise
+                connection.close()
+                delay = compute_delay(attempt - 1, exc.retry_after, cap=PROBE_RETRY_CAP)
+                if delay > 0:
+                    time.sleep(delay)
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                get_plan = _probe_get(connection, url, headers, auth)
+                break
+            except RateLimited as exc:
+                if attempt >= MAX_PROBE_ATTEMPTS:
+                    raise
+                connection.close()
+                delay = compute_delay(attempt - 1, exc.retry_after, cap=PROBE_RETRY_CAP)
+                if delay > 0:
+                    time.sleep(delay)
     finally:
         connection.close()
     if head_plan is not None and get_plan.size is None:

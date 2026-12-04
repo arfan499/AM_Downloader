@@ -129,16 +129,20 @@ Known defects / carried uncertainty:
 
 ## Gotchas
 
-### KNOWN FLAKE (open, 2026-12-04)
-`tests/integration/test_download_engine.py::test_429_dials_down_and_still_completes` is
-non-deterministic: the builder saw 143/143 OK, the orchestrator's next run failed this one with
-`AssertionError: 0 not greater than or equal to 1` on `server.status_counts[429]`. The download
-completed without the server ever answering 429, so either the rate-limit window let every request
-through or the engine finished before the threshold was crossed. Fix by forcing the condition (tight
-global rate limit, more segments than the window allows) so at least one 429 MUST occur, rather than
-hoping timing produces one. A gate that passes 4 runs in 5 is not a gate.
-Same run also showed `ResourceWarning: unclosed <socket ...>` at `engine/worker.py:181` — a socket
-leak on the retry path. Fix before release.
+### KNOWN FLAKE (CLOSED 2026-12-04)
+`test_429_dials_down_and_still_completes` was non-deterministic: it relied on two sockets
+overlapping, so it took up to 63 s and failed 2 of 3 runs. It is now deterministic.
+Two things were wrong, and only one was the test:
+1. TEST: replaced the concurrency-dependent setup with a server knob that answers the first N
+   *ranged* GETs with 429 (`--fail-429-ranges`), skipping the probe's `bytes=0-0`. 5/5 passes
+   in 0.4 s each.
+2. ENGINE, a real defect: `planner.probe()` had no retry, so a 429 on the very first request
+   raised `RateLimited` straight out of `Download.run()` and killed the download. Any host that
+   throttles your first request was un-downloadable. Fixed with a bounded retry
+   (`MAX_PROBE_ATTEMPTS = 4`, honouring Retry-After, capped at 5 s), and covered by a new
+   regression test `test_429_on_the_probe_is_retried_not_fatal`.
+Suite is now 164 tests, ~8 s, green on two consecutive full runs.
+Still open: `ResourceWarning: unclosed <socket ...>` at `engine/worker.py:181` on the retry path.
 
 - Windows GUI distribution: single-file publish requires `--self-contained` for machines without
   .NET; MSIX needs a signing certificate. Decide packaging before the first release build.
