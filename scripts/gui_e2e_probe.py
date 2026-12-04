@@ -29,6 +29,8 @@ print("pair:", urllib.request.urlopen(pair, timeout=5).read().decode())
 payload = {"url": url}
 if filename:
     payload["filename"] = filename
+if "--referer" in sys.argv:
+    payload["referer"] = sys.argv[sys.argv.index("--referer") + 1]
 req = urllib.request.Request(
     base + "/add", data=json.dumps(payload).encode(), method="POST",
     headers={"Content-Type": "application/json", "X-AMDL-Token": token})
@@ -39,7 +41,7 @@ row = None
 while time.time() < deadline:
     db = sqlite3.connect(base_dir / "state.db", timeout=5)
     row = db.execute(
-        "select state, size, total_bytes, conns, error from downloads "
+        "select state, size, total_bytes, conns, error, referer from downloads "
         "where url = ? order by created_at desc limit 1", (url,)).fetchone()
     db.close()
     if row and row[0] in ("complete", "failed"):

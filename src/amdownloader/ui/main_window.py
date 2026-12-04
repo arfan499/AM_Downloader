@@ -392,10 +392,11 @@ class MainWindow:
             self._show_message(TEXT["api_port_busy"].format(port=self.settings.api_port))
             self._api = None
 
-    def _api_add(self, url: str, filename: str | None, folder: str | None) -> None:
+    def _api_add(self, url: str, filename: str | None, folder: str | None,
+                 referer: str | None = None) -> None:
         """Called from the API thread; the controller queues it, Tk is never touched."""
         self.controller.add(url, folder=folder or self.settings.default_folder,
-                            filename=filename)
+                            filename=filename, referer=referer)
 
     def _check_updates_on_start(self) -> None:
         """One quiet check at launch; never blocks the window and never nags twice."""

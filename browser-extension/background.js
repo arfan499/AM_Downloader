@@ -9,14 +9,14 @@ async function settings() {
   return { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
 }
 
-async function send(url) {
+async function send(url, referer) {
   const { token, port } = await settings();
   if (!token) return { ok: false, error: "not paired" };
   try {
     const response = await fetch(`http://127.0.0.1:${port}/add`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-AMDL-Token": token },
-      body: JSON.stringify({ url })
+      body: JSON.stringify({ url, referer })
     });
     return await response.json();
   } catch (error) {
@@ -36,7 +36,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (!/^https?:/i.test(item.url)) return;          // never touch blob:, data:, file:
   if (/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(item.url)) return; // our own API
 
-  const result = await send(item.url);
+  const result = await send(item.url, item.referrer || null);
   if (result && result.ok) {
     // The POST is async; a tiny file can finish while it is in flight. Never cancel a download
     // that already completed, and only erase the browser entry we actually cancelled.
@@ -74,6 +74,6 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
   if (info.menuItemId !== "amdl-send") return;
   const url = info.linkUrl || info.srcUrl;
   if (!url) return;
-  const result = await send(url);
+  const result = await send(url, info.pageUrl || null);
   badge(result && result.ok ? "✓" : "!", result && result.ok ? "#2f6b4f" : "#9b3b34");
 });

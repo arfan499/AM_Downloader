@@ -47,11 +47,15 @@ async function main() {
   onInstalled();
   assert.strictEqual(menuCreate.id, "amdl-send");
 
-  // 1. successful hand-off cancels and erases the browser download
-  await onCreated({ id: 1, url: "https://example.com/a.bin" });
+  // 1. successful hand-off cancels and erases the browser download, and forwards the referer
+  fetches = [];
+  await onCreated({ id: 1, url: "https://example.com/a.bin",
+                    referrer: "https://example.com/page" });
   assert.strictEqual(cancels.length, 1);
   assert.strictEqual(erases.length, 1);
   assert.ok(badges.includes("✓"));
+  assert.strictEqual(JSON.parse(fetches[0].opts.body).referer, "https://example.com/page",
+                     "the page URL must reach the app as referer");
 
   // 2. app offline: nothing is cancelled, the user is notified
   fetches = []; cancels = []; erases = []; notices = [];
@@ -69,12 +73,14 @@ async function main() {
   await onCreated({ id: 5, url: "http://127.0.0.1:47823/ping" });
   assert.strictEqual(fetches.length, 0);
 
-  // 4. right-click menu sends the link
+  // 4. right-click menu sends the link and the page it was clicked on
   fetches = [];
-  await menuClick({ menuItemId: "amdl-send", linkUrl: "https://example.com/c.bin" });
+  await menuClick({ menuItemId: "amdl-send", linkUrl: "https://example.com/c.bin",
+                    pageUrl: "https://example.com/articles/1" });
   assert.strictEqual(fetches.length, 1);
   const sent = JSON.parse(fetches[0].opts.body);
   assert.strictEqual(sent.url, "https://example.com/c.bin");
+  assert.strictEqual(sent.referer, "https://example.com/articles/1");
   assert.strictEqual(fetches[0].opts.headers["X-AMDL-Token"], "test-token");
 
   // 5b. the download finished while the POST was in flight: do not cancel or erase it

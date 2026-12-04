@@ -18,8 +18,9 @@ class LocalApiTests(unittest.TestCase):
         self.assertTrue(self.api.start(), self.api.last_error)
         self.addCleanup(self.api.stop)
 
-    def _record(self, url: str, filename: str | None, folder: str | None) -> None:
-        self.added.append((url, filename, folder))
+    def _record(self, url: str, filename: str | None, folder: str | None,
+                referer: str | None = None) -> None:
+        self.added.append((url, filename, folder, referer))
 
     # -- helpers -----------------------------------------------------------
 
@@ -64,7 +65,7 @@ class LocalApiTests(unittest.TestCase):
             {"url": "https://example.com/f.bin", "filename": "f.bin"}, token=self.token)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(self.added, [("https://example.com/f.bin", "f.bin", None)])
+        self.assertEqual(self.added, [("https://example.com/f.bin", "f.bin", None, None)])
 
     def test_missing_url_is_a_client_error_not_a_crash(self) -> None:
         status, body = self.post({"filename": "x"}, token=self.token)
@@ -82,7 +83,8 @@ class LocalApiTests(unittest.TestCase):
             self.assertEqual(exc.code, 404)
 
     def test_handler_error_is_reported_not_raised(self) -> None:
-        def explode(url: str, filename: str | None, folder: str | None) -> None:
+        def explode(url: str, filename: str | None, folder: str | None,
+                    referer: str | None = None) -> None:
             raise ValueError("nope")
 
         api = LocalApi(self.token, on_add=explode, port=0)
@@ -99,6 +101,15 @@ class LocalApiTests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             self.assertEqual(exc.code, 400)
             self.assertIn("nope", json.loads(exc.read().decode())["error"])
+
+
+    def test_referer_is_forwarded_to_the_callback(self) -> None:
+        status, body = self.post(
+            {"url": "https://example.com/f.bin", "referer": "https://example.com/page"},
+            token=self.token)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(self.added[0][3], "https://example.com/page")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,18 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.5.0 — 2026-12-04
+
+### Added
+- **`Referer` is forwarded end to end.** The extension sends the page URL (the download's referrer
+  on intercept, the clicked page on the context menu), `/add` accepts it, the controller stores it
+  in the existing `referer` column and sends it on both the probe and every worker request. Many
+  CDNs and file hosts answer 403 to a hotlinked request without it.
+- `docs/adr/0001-extension-app-boundary.md` records what each side owns and why cookies are still
+  not forwarded.
+- Tests: referer forwarding at the API callback, a full download through `controller.add(referer=)`
+  that asserts the server received `Referer`, and the same through the real `/add` endpoint.
+
 ## 0.4.2 — 2026-12-04
 
 ### Fixed

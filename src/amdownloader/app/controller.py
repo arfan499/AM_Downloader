@@ -134,7 +134,7 @@ class DownloadController:
         self._thread.start()
 
     def add(self, url: str, folder: str | None = None, filename: str | None = None,
-            conns: int | None = None) -> None:
+            conns: int | None = None, referer: str | None = None) -> None:
         """Queue a new download.  Raises ``ValueError`` for an unusable URL."""
         cleaned = (url or "").strip()
         split_url(cleaned)  # pure validation; raises for non-http(s) or hostless URLs
@@ -143,6 +143,7 @@ class DownloadController:
             "folder": folder or self._settings.default_folder,
             "filename": filename or None,
             "conns": conns,
+            "referer": referer or None,
         }))
 
     def pause(self, download_id: str) -> None:
@@ -265,6 +266,7 @@ class DownloadController:
         url = str(payload["url"])
         folder_text = str(payload["folder"] or self._settings.default_folder)
         filename = payload.get("filename")
+        referer = payload.get("referer")
         folder = Path(folder_text).expanduser()
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -300,11 +302,13 @@ class DownloadController:
             record = DownloadRecord(
                 id=download_id, url=url, final_path=os.fspath(target),
                 part_path=os.fspath(part_path(target)), size=None, etag=None,
-                last_modified=None, content_type=None, state="queued", conns=conns)
+                last_modified=None, content_type=None, state="queued", conns=conns,
+                referer=referer)
         else:
             record = existing
             record.url = url
             record.conns = conns
+            record.referer = referer or record.referer
             record.state = "queued"
         self._repo.upsert_download(record)
 
@@ -495,7 +499,9 @@ class DownloadController:
     def _runner_main(self, link: _Link) -> None:
         engine: DownloadEngine | None = None
         try:
-            plan = probe(link.record.url, timeout=PROBE_TIMEOUT)
+            referer = link.record.referer
+            headers = {"Referer": referer} if referer else None
+            plan = probe(link.record.url, headers=headers, timeout=PROBE_TIMEOUT)
             dest = self._resume_destination(link, plan)
             if dest is None:
                 folder = Path(link.folder)
@@ -509,6 +515,7 @@ class DownloadController:
             self._post("prepared", link.id, plan, os.fspath(dest))
             config = EngineConfig(url=link.record.url, dest=dest, conns=link.conns,
                                   auto_tune=self._settings.auto_conns,
+                                  headers=headers or {},
                                   part_path=part_path(dest))
             engine = DownloadEngine(
                 config, plan=plan, resume_tasks=link.resume_tasks,

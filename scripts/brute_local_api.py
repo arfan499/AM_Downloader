@@ -24,9 +24,10 @@ def main() -> int:
     added: list[tuple[str, str | None, str | None]] = []
     lock = threading.Lock()
 
-    def on_add(url: str, filename: str | None, folder: str | None) -> None:
+    def on_add(url: str, filename: str | None, folder: str | None,
+               referer: str | None = None) -> None:
         with lock:
-            added.append((url, filename, folder))
+            added.append((url, filename, folder, referer))
 
     api = LocalApi(token, on_add=on_add, port=0)
     if not api.start():

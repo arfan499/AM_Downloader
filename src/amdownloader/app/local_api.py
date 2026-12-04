@@ -31,21 +31,24 @@ def new_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def _extract(payload: dict[str, Any]) -> tuple[str, str | None, str | None]:
+def _extract(payload: dict[str, Any]) -> tuple[str, str | None, str | None, str | None]:
     url = str(payload.get("url") or "").strip()
     if not url:
         raise ValueError("url is required")
     filename = payload.get("filename")
     folder = payload.get("folder")
+    referer = payload.get("referer")
     return (url,
             str(filename).strip() if filename else None,
-            str(folder).strip() if folder else None)
+            str(folder).strip() if folder else None,
+            str(referer).strip() if referer else None)
 
 
 class LocalApi:
     """Threaded HTTP server for one purpose: accept "download this" from the browser."""
 
-    def __init__(self, token: str, on_add: Callable[[str, str | None, str | None], None],
+    def __init__(self, token: str,
+                 on_add: Callable[[str, str | None, str | None, str | None], None],
                  port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> None:
         self.token = token
         self._on_add = on_add
@@ -121,12 +124,12 @@ class LocalApi:
                     return
                 try:
                     payload = json.loads(raw_body.decode("utf-8"))
-                    url, filename, folder = _extract(payload)
+                    url, filename, folder, referer = _extract(payload)
                 except (ValueError, UnicodeDecodeError) as exc:
                     self._json(400, {"ok": False, "error": str(exc)})
                     return
                 try:
-                    api._on_add(url, filename, folder)
+                    api._on_add(url, filename, folder, referer)
                 except Exception as exc:  # never leak a traceback to the browser
                     api.last_error = str(exc)
                     self._json(400, {"ok": False, "error": str(exc)})

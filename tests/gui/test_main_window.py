@@ -109,5 +109,38 @@ class MainWindowTests(ServerTestCase):
         finally:
             probe.close()
 
+    def test_referer_reaches_the_server(self):
+        self.controller.add(self.server.url("/file.bin"), filename="ref.bin",
+                            referer="https://example.com/page")
+        values = self.pump_until_state("complete")
+        self.assertIsNotNone(values, "download did not complete")
+        headers = [entry.headers.get("Referer") for entry in self.server.request_log]
+        self.assertIn("https://example.com/page", headers,
+                      f"no Referer reached the server; saw {headers}")
+
+
+    def test_browser_api_referer_reaches_the_server(self):
+        import json
+        import urllib.request
+
+        api = self.window._api
+        payload = json.dumps({
+            "url": self.server.url("/file.bin"),
+            "filename": "api-ref.bin",
+            "referer": "https://example.com/from-api",
+        }).encode()
+        request = urllib.request.Request(
+            api.base_url + "/add", data=payload, method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-AMDL-Token": self.settings.api_token})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+        values = self.pump_until_state("complete")
+        self.assertIsNotNone(values, "download did not complete")
+        headers = [entry.headers.get("Referer") for entry in self.server.request_log]
+        self.assertIn("https://example.com/from-api", headers,
+                      f"the API referer did not reach the server; saw {headers}")
+
+
 if __name__ == "__main__":
     unittest.main()
