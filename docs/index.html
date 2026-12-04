@@ -18,7 +18,7 @@
   "name": "AM Downloader",
   "operatingSystem": "Windows 10, Windows 11",
   "applicationCategory": "UtilitiesApplication",
-  "softwareVersion": "0.3.0",
+  "softwareVersion": "0.4.0",
   "license": "https://opensource.org/licenses/MIT",
   "isAccessibleForFree": true,
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -72,6 +72,8 @@
     <li><strong>Crash-safe resume.</strong> Progress lives in SQLite; a changed remote file
         restarts cleanly instead of producing a corrupt download.</li>
     <li><strong>Portable.</strong> One .exe. No installer, no administrator rights.</li>
+    <li><strong>Browser hand-off.</strong> Takes downloads from Chrome, Edge and Brave, the way IDM
+        does: right-click a link, or let it take over. Loopback only, token-paired.</li>
     <li><strong>No dependencies.</strong> Built on the Python standard library and tkinter.</li>
     <li><strong>Command line too.</strong> <code>amdl URL -o file.bin --json</code> for scripts.</li>
   </ul>
@@ -82,6 +84,17 @@
   throughput measured 1.57 / 6.27 / 12.72 / 25.28 MB/s at 1 / 4 / 8 / 16 connections. Servers that
   do not throttle per connection see less benefit, and some answer HTTP 429 if you open too many,
   so the app measures and adjusts rather than guessing.</p>
+
+  <h2>Browser integration</h2>
+  <p>Downloads started in Chrome, Edge or Brave can be handed to the app instead. The app listens
+  on <code>127.0.0.1</code> only, behind a pairing token it shows in Settings; nothing is reachable
+  from the network and every request is refused without the token. Install the extension in two
+  minutes: Settings &rarr; tick <em>Accept downloads from the browser extension</em> &rarr; copy the
+  token &rarr; <code>chrome://extensions</code> &rarr; Developer mode &rarr; Load unpacked &rarr;
+  paste the token. Then right-click any link and choose <em>Download with AM Downloader</em>.</p>
+  <p>Two limits worth stating plainly: the extension is unpacked rather than published to a store,
+  and it does not forward your cookies, so sites that require a login session will not authenticate
+  inside the app. The project does not guess at your credentials.</p>
 
   <h2>What it does not do</h2>
   <p>No torrents, no magnet links, no video-site ripping. Windows only. The build is unsigned, so
