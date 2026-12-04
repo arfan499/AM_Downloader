@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from amdownloader.app.settings import Settings
-from amdownloader.ui.theme import PALETTES, detect_system_mode, resolve_mode
+from amdownloader.ui.theme import PALETTES, detect_system_mode, resolve_mode, tag_colors
 
 
 class ResolveModeTests(unittest.TestCase):
@@ -36,6 +36,15 @@ class SettingsThemeTests(unittest.TestCase):
     def test_bogus_theme_is_normalised_to_light(self) -> None:
         settings = Settings(default_folder="C:/tmp", theme="chartreuse").normalized()
         self.assertEqual(settings.theme, "light")
+
+    def test_tag_colors_resolves_auto(self) -> None:
+        """Regression: 'auto' fell through to the light palette, painting dark-on-dark rows."""
+        self.assertEqual(tag_colors("auto"), tag_colors(detect_system_mode()))
+
+    def test_dark_palette_rows_differ_from_the_background(self) -> None:
+        dark = PALETTES["dark"]
+        for state, colour in tag_colors("dark").items():
+            self.assertNotEqual(colour.lower(), dark["bg"].lower(), f"{state} invisible")
 
     def test_palettes_have_the_keys_the_ui_uses(self) -> None:
         required = {"bg", "fg", "field", "accent", "select_bg", "select_fg", "border",

@@ -115,7 +115,9 @@ class PartFileTests(TemporaryDirTestCase):
         writer = part.writer(0)
         writer.write(0, b"data")
         writer.close()
-        part.fsync()
+        part.fsync()  # must not raise after the writers are gone
+        self.assertTrue((self.tmp / "part.bin").exists())
+        self.assertEqual((self.tmp / "part.bin").stat().st_size, 4)
         part.close()
 
     def test_fsync_missing_file_is_an_error(self) -> None:

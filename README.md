@@ -12,7 +12,7 @@ AM Downloader is a free, open-source download manager for Windows 10 and 11 that
 
 0.x. It works and it is tested, but the interface and the state format can still change.
 
-- 183 unit and integration tests pass: `python -m unittest discover -s tests -t . -v`
+- 190 unit and integration tests pass: `python -m unittest discover -s tests -t . -v`
 - A 64 MiB download over 4 connections completed byte-identical (SHA-256 match) in 0.44 s against the local test server.
 - The Windows build is unsigned. There is no torrent support and no macOS or Linux build.
 
@@ -135,6 +135,10 @@ python -m unittest discover -s tests -t . -v
 | `tools/testserver/` | Local controllable HTTP server used by the tests |
 | `plans/` | Design documents |
 | `spike/` | Throughput experiments |
+
+## Author
+
+Designed and developed by **Arfan Mahmood** (Pakistan) — https://github.com/arfan499
 
 ## Licence
 

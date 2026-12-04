@@ -34,6 +34,8 @@ class Settings:
     theme: str = "light"
     #: Let the engine choose the connection count from measured throughput, up to max_conns.
     auto_conns: bool = True
+    #: Start with Windows (per-user Run key).
+    start_with_windows: bool = False
 
     def normalized(self) -> "Settings":
         """Return a copy with every field inside its legal range."""
@@ -46,6 +48,7 @@ class Settings:
             clipboard_monitor=bool(self.clipboard_monitor),
             theme=theme,
             auto_conns=bool(self.auto_conns),
+            start_with_windows=bool(self.start_with_windows),
         )
 
 

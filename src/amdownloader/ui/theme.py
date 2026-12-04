@@ -164,6 +164,9 @@ def apply_theme(root: tk.Misc, mode: str = "light") -> Theme:
     style.map("Treeview.Heading", background=[("active", palette["bg"])])
     style.configure("Status.TLabel", background=palette["status_bg"],
                     foreground=palette["fg"], padding=(scale * 8, scale * 4))
+    style.configure("AboutTitle.TLabel", background=palette["bg"], foreground=palette["fg"],
+                    font=heading_font)
+    style.configure("Link.TLabel", background=palette["bg"], foreground=palette["accent"])
     style.configure("Toolbar.TFrame", background=palette["bg"])
     style.configure("TButton", background=palette["field"], foreground=palette["fg"],
                     bordercolor=palette["border"], lightcolor=palette["field"],
@@ -236,8 +239,12 @@ def style_window(window: tk.Misc) -> None:
 
 
 def tag_colors(mode: str = "light") -> dict[str, str]:
-    """Map a download state to the Treeview row foreground colour."""
-    palette = PALETTES.get(mode, PALETTES["light"])
+    """Map a download state to the Treeview row foreground colour.
+
+    ``"auto"`` must be resolved first: passing it through to ``PALETTES.get`` silently
+    returned the light palette, which paints dark text on the dark table (invisible rows).
+    """
+    palette = PALETTES.get(resolve_mode(mode), PALETTES["light"])
     return {
         "active": palette["state_active"],
         "queued": palette["state_queued"],

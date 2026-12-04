@@ -1,0 +1,81 @@
+AM Downloader 0.1.0 - Windows
+=============================
+
+Designed and developed by Arfan Mahmood (Pakistan)
+https://github.com/arfan499/AM_Downloader
+MIT licence - free to use, modify and share.
+
+Two ways to use this. Pick one.
+
+
+A) PORTABLE - nothing installed
+-------------------------------
+Run:  AMDownloader.exe
+
+No installer, no admin rights, nothing written to Program Files. You can keep it on a USB
+stick. Settings live in %LOCALAPPDATA%\AMDownloader.
+
+To remove: delete the file.
+
+
+B) INSTALL - Start Menu and Desktop shortcuts
+---------------------------------------------
+Right-click  install.ps1  ->  "Run with PowerShell"
+
+That copies the app into %LOCALAPPDATA%\Programs\AMDownloader, adds Start Menu and Desktop
+shortcuts, and registers it under Settings > Apps so it uninstalls normally.
+No admin rights needed.
+
+To remove: Settings > Apps > Installed apps > AM Downloader > Uninstall
+(or run uninstall.ps1). Your downloads are never touched.
+
+
+FIRST RUN: the SmartScreen warning
+----------------------------------
+Both options are unsigned (code signing costs money). Windows will show
+"Windows protected your PC" the first time.
+
+Click  More info  ->  Run anyway.
+
+This is not a virus detection. It only means nobody paid for a signing certificate.
+If you would rather not trust a prebuilt binary, build it from source - the README explains
+how, and the whole project is MIT licensed.
+
+
+USING IT
+--------
+1. Copy a download link, or use Add and paste it.
+2. Pick a folder and press Add.
+3. Pause and Resume keep the partial file; closing the app does not lose progress.
+
+Connections: up to 999 per download. Leave "Choose automatically" ticked and the app raises
+and lowers the count based on the speed it actually gets.
+
+Clipboard: Settings > "Watch the clipboard for URLs" opens the Add dialog when you copy a link.
+
+Start with Windows: Settings > "Start with Windows".
+
+
+TROUBLESHOOTING
+---------------
+A download is slow or stuck at 0 B/s
+  Some servers limit bandwidth per connection, and some answer HTTP 429 when you open many.
+  Lower the connection count for that host, or leave auto-tuning on.
+
+"Windows protected your PC"
+  See the SmartScreen section above. More info -> Run anyway.
+
+Where are my settings?
+  %LOCALAPPDATA%\AMDownloader\config.json
+  The download state database is state.db in the same folder.
+
+Nothing appears when I copy a link
+  Settings > tick "Watch the clipboard for URLs". The app must be running.
+
+
+COMMAND LINE (for scripts and AI agents)
+----------------------------------------
+amdl.exe URL -o out.bin --conns 32 --json
+
+Prints one JSON object on stdout: ok, path, bytes, sha256, elapsed, exit_code.
+Exit codes: 0 ok, 1 failed, 2 bad arguments, 130 paused (resume with --resume).

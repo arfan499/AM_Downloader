@@ -32,7 +32,18 @@ $ExeName    = 'AMDownloader.exe'
 
 $here       = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot   = Split-Path -Parent $here
-if (-not $Source) { $Source = Join-Path $repoRoot 'dist\AMDownloader' }
+if (-not $Source) {
+    # Accept either layout: a repo checkout (dist\AMDownloader) or the release zip, where the
+    # app folder sits next to this script.
+    $candidates = @(
+        (Join-Path $repoRoot 'dist\AMDownloader'),
+        (Join-Path $here 'AMDownloader')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path (Join-Path $candidate $ExeName)) { $Source = $candidate; break }
+    }
+    if (-not $Source) { $Source = $candidates[0] }
+}
 
 if (-not (Test-Path (Join-Path $Source $ExeName))) {
     throw "Build not found: '$Source\$ExeName'. Run: pyinstaller --noconfirm --clean --windowed --name AMDownloader --onedir src\amdownloader\__main__.py"
@@ -57,6 +68,14 @@ Copy-Item -Path (Join-Path $Source '*') -Destination $installDir -Recurse -Force
 $uninstaller = Join-Path $here 'uninstall.ps1'
 if (Test-Path $uninstaller) {
     Copy-Item $uninstaller (Join-Path $installDir 'uninstall.ps1') -Force
+}
+
+# Ship the command-line build alongside the GUI when it is part of the download, so agents
+# and scripts can call it from the same folder (no PATH edit, no admin).
+$cliCandidate = Join-Path (Split-Path -Parent $Source) 'amdl.exe'
+if (Test-Path $cliCandidate) {
+    Copy-Item $cliCandidate (Join-Path $installDir 'amdl.exe') -Force
+    Write-Host "  cli: $installDir\amdl.exe"
 }
 
 # 2. Shortcuts.

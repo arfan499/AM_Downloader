@@ -10,14 +10,17 @@ from __future__ import annotations
 import os
 import time
 import tkinter as tk
+from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
 from amdownloader.app.controller import STATE_REMOVED, DownloadController, DownloadView
 from amdownloader.app.events import Event, Failed, Finished, LogLine, Progress, StateChanged
 from amdownloader.app.settings import Settings, save_settings
+from amdownloader.app.startup import set_enabled as set_start_with_windows
 from amdownloader.ui import presenters
 from amdownloader.ui.add_dialog import AddDialog
+from amdownloader.ui.about_dialog import AboutDialog
 from amdownloader.ui.pump import EventPump
 from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.strings import TEXT
@@ -107,6 +110,7 @@ class MainWindow:
             ("toolbar_resume", self._on_resume),
             ("toolbar_remove", self._on_remove),
             ("toolbar_settings", self._on_settings),
+            ("toolbar_about", self._on_about),
         )
         self.buttons: dict[str, ttk.Button] = {}
         for index, (key, command) in enumerate(specs):
@@ -438,6 +442,10 @@ class MainWindow:
         if download_id:
             self.controller.remove(download_id)
 
+    def _on_about(self) -> None:
+        dialog = AboutDialog(self.root)
+        self.root.wait_window(dialog.window)
+
     def _on_settings(self) -> None:
         dialog = SettingsDialog(self.root, self.settings)
         self.root.wait_window(dialog.window)
@@ -454,6 +462,16 @@ class MainWindow:
         self.theme = apply_theme(self.root, self.settings.theme)
         self._configure_tags()
         self.controller.apply_settings(self.settings)
+        if not set_start_with_windows(self.settings.start_with_windows):
+            # Registry refused (policy, locked hive): do not silently pretend it worked.
+            self.settings = replace(self.settings,
+                                    start_with_windows=not self.settings.start_with_windows)
+            try:
+                save_settings(self.settings)
+            except OSError:  # pragma: no cover - disk trouble already surfaced elsewhere
+                pass
+            messagebox.showwarning(TEXT["error_title"], TEXT["settings_startup_failed"],
+                                   parent=self.root)
         self._sync_rows()
 
     def _on_double_click(self, event: tk.Event) -> None:

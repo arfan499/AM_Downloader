@@ -14,6 +14,15 @@ TEXT: dict[str, str] = {    # window
     "toolbar_resume": "Resume",
     "toolbar_remove": "Remove",
     "toolbar_settings": "Settings",
+    "toolbar_about": "About",
+    # about window
+    "about_title": "About AM Downloader",
+    "about_version": "Version {version}",
+    "about_designer": "Designed and developed by {author}",
+    "about_country": "Made in {country}",
+    "about_license": "Licence: MIT - free to use, modify and share.",
+    "about_built_with": "Python 3.12 + tkinter. No runtime dependencies.",
+    "about_close": "Close",
     # tree columns
     "column_name": "Name",
     "column_size": "Size",
@@ -58,6 +67,9 @@ TEXT: dict[str, str] = {    # window
     "settings_concurrent": "Simultaneous downloads:",
     "settings_auto_conns": "Choose automatically (up to the limit)",
     "settings_clipboard": "Watch the clipboard for URLs",
+    "settings_startup": "Start with Windows",
+    "settings_startup_failed": "Windows refused to register the startup entry. "
+                               "The setting has been turned back off.",
     "settings_theme": "Theme:",
     "settings_theme_light": "Light",
     "settings_theme_dark": "Dark",

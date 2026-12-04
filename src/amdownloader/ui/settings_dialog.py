@@ -47,6 +47,7 @@ class SettingsDialog:
         self._concurrent_var = tk.StringVar(value=str(settings.max_concurrent))
         self._clipboard_var = tk.BooleanVar(value=settings.clipboard_monitor)
         self._auto_var = tk.BooleanVar(value=settings.auto_conns)
+        self._startup_var = tk.BooleanVar(value=settings.start_with_windows)
         self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
                                                             TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
@@ -75,23 +76,26 @@ class SettingsDialog:
         ttk.Checkbutton(self.window, text=TEXT["settings_clipboard"],
                         variable=self._clipboard_var).grid(
             row=3, column=0, columnspan=3, sticky="w", padx=10, pady=4)
+        ttk.Checkbutton(self.window, text=TEXT["settings_startup"],
+                        variable=self._startup_var).grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
 
         ttk.Label(self.window, text=TEXT["settings_theme"]).grid(
-            row=4, column=0, sticky="w", padx=10, pady=4)
+            row=5, column=0, sticky="w", padx=10, pady=4)
         theme_labels = list(THEME_LABELS.values())
         ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
-                     state="readonly", width=22).grid(row=4, column=1, sticky="w", pady=4)
+                     state="readonly", width=22).grid(row=5, column=1, sticky="w", pady=4)
         ttk.Label(
             self.window,
             text=TEXT["settings_theme_current"].format(
                 mode=resolve_mode(settings.theme).capitalize()),
-        ).grid(row=5, column=1, columnspan=2, sticky="w", padx=(0, 10))
+        ).grid(row=6, column=1, columnspan=2, sticky="w", padx=(0, 10))
 
         ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
-            row=5, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+            row=7, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
 
         buttons = ttk.Frame(self.window)
-        buttons.grid(row=6, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
+        buttons.grid(row=8, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
         ttk.Button(buttons, text=TEXT["settings_ok"], command=self._on_ok).grid(
             row=0, column=0, padx=(0, 6))
         ttk.Button(buttons, text=TEXT["settings_cancel"], command=self._on_cancel).grid(
@@ -130,6 +134,7 @@ class SettingsDialog:
             clipboard_monitor=bool(self._clipboard_var.get()),
             theme=theme,
             auto_conns=bool(self._auto_var.get()),
+            start_with_windows=bool(self._startup_var.get()),
         ).normalized()
         self._destroy()
 
