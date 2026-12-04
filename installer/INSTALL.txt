@@ -1,4 +1,4 @@
-AM Downloader 0.2.0 - Windows
+AM Downloader 0.3.0 - Windows
 =============================
 
 Designed and developed by Arfan Mahmood (Pakistan)
@@ -84,3 +84,4 @@ amdl.exe URL -o out.bin --conns 32 --json
 
 Prints one JSON object on stdout: ok, path, bytes, sha256, elapsed, exit_code.
 Exit codes: 0 ok, 1 failed, 2 bad arguments, 130 paused (resume with --resume).
+

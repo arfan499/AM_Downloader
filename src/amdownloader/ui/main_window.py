@@ -8,6 +8,7 @@ the controller's in-memory snapshot and consumes events on the Tk thread.
 from __future__ import annotations
 
 import os
+import threading
 import time
 import tkinter as tk
 from dataclasses import replace
@@ -23,6 +24,7 @@ from amdownloader.ui.add_dialog import AddDialog
 from amdownloader.ui.about_dialog import AboutDialog
 from amdownloader.ui.pump import EventPump
 from amdownloader.ui.settings_dialog import SettingsDialog
+from amdownloader.ui.update_dialog import UpdateDialog
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import apply_theme, resolve_mode, tag_colors
 from amdownloader.util.urlutil import is_http_url
@@ -75,6 +77,7 @@ class MainWindow:
         self._update_details()
         self._update_status()
         self._schedule_refresh()
+        self._check_updates_on_start()
 
     # -- construction ------------------------------------------------------
 
@@ -111,6 +114,7 @@ class MainWindow:
             ("toolbar_remove", self._on_remove),
             ("toolbar_settings", self._on_settings),
             ("toolbar_about", self._on_about),
+            ("toolbar_update", self._on_update),
             ("toolbar_quit", self.close),
         )
         self.buttons: dict[str, ttk.Button] = {}
@@ -374,6 +378,25 @@ class MainWindow:
         self._update_status()
         self._schedule_refresh()
 
+    def _check_updates_on_start(self) -> None:
+        """One quiet check at launch; never blocks the window and never nags twice."""
+        def worker() -> None:
+            try:
+                from amdownloader.app import update as update_mod
+
+                release = update_mod.check(timeout=6.0)
+            except Exception:  # pragma: no cover - offline is normal
+                return
+            if release and release.is_newer:
+                try:
+                    self.root.after(0, lambda: self._show_message(
+                        TEXT["update_available"].format(version=release.version)
+                        + "  " + TEXT["toolbar_update"]))
+                except tk.TclError:  # pragma: no cover - window already gone
+                    pass
+
+        threading.Thread(target=worker, name="amdl-update-startup", daemon=True).start()
+
     def _follow_system_theme(self) -> None:
         """Re-theme while the theme is "auto" and Windows switches light/dark."""
         if self.settings.theme != "auto":
@@ -442,6 +465,10 @@ class MainWindow:
         download_id = self._selected_id()
         if download_id:
             self.controller.remove(download_id)
+
+    def _on_update(self) -> None:
+        dialog = UpdateDialog(self.root, on_install=self.close)
+        self.root.wait_window(dialog.window)
 
     def _on_about(self) -> None:
         dialog = AboutDialog(self.root)

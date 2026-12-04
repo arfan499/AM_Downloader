@@ -24,7 +24,11 @@ The executable is not code-signed, so Windows SmartScreen shows "Windows protect
 
 ### Install on Windows (recommended)
 
-From a clone of this repo, after building (see below):
+Download `AMDownloader-Setup-0.3.0.exe` from the Releases page and double-click it. It installs
+to `%LOCALAPPDATA%\Programs\AMDownloader`, adds Start Menu and Desktop shortcuts, registers an
+entry under Settings > Apps, and starts the app. No administrator rights, no PowerShell.
+
+Or, from a clone of this repo, after building (see below):
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\install.ps1
@@ -68,6 +72,7 @@ Requires Python 3.12 with tkinter. No other packages are needed at runtime.
 - tkinter GUI with a download list, progress, speed, ETA and a details pane.
 - Closing the window minimises to the taskbar and keeps downloads running; Quit exits.
 - Optional start with Windows, starting minimised.
+- In-app update check with one-click install, and a single-file installer.
 - Diagnostic CLI: `python -m amdownloader.cli URL -o out --conns N`
 
 ## How it gets its speed

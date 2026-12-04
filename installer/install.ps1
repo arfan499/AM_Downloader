@@ -26,7 +26,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $AppName    = 'AM Downloader'
-$Version    = '0.2.0'
+$Version    = '0.3.0'
 $Publisher  = 'Arfan Mahmood'
 $ExeName    = 'AMDownloader.exe'
 
@@ -127,3 +127,4 @@ Write-Host "$AppName $Version installed."
 Write-Host "  launch      : Start Menu > $AppName, or: `"$exePath`""
 Write-Host "  uninstall   : Settings > Apps > Installed apps > $AppName"
 Write-Host "  settings    : $env:LOCALAPPDATA\AMDownloader\config.json"
+

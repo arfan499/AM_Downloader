@@ -2,6 +2,21 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.3.0 — 2026-12-04
+
+### Added
+- **In-app updates**: the app checks GitHub once at launch (silently) and from the **Update**
+  button. When a newer release exists it offers "Download and install", which fetches the
+  right artifact for your shape (portable exe or setup zip), closes, swaps the files via a
+  short helper script that waits for the process to exit, and restarts.
+- **Single-file installer**: `AMDownloader-Setup-0.3.0.exe` bundles the app and installs it
+  on double-click — no PowerShell knowledge, no unzipping.
+
+### Notes
+- The update check uses the public GitHub API, needs no token, and fails silently when
+  offline. The update download is unsigned like the app, so SmartScreen may warn on the
+  first launch of a freshly installed version.
+
 ## 0.2.0 — 2026-12-04
 
 Second public build. The download engine is unchanged in how it writes bytes; what changed is
