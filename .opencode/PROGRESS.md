@@ -7,26 +7,23 @@ AM Downloader: Windows GUI download manager in the spirit of IDM but faster and 
 parallel connections, saturate available bandwidth, installable desktop app, clean resume/queue UI.
 
 ## Current state
-Engine M1/M2 COMPLETE and verified. Name DECIDED: AM Downloader.
-`python -m unittest discover -s tests -t . -v` -> `Ran 143 tests ... OK`, exit 0 (unit +
-integration, no internet; all network tests use `tools\testserver`).
-E2E: 64 MiB from the local testserver, `--conns 4`, CLI exit 0, SHA-256 matches the served
-payload (`2384eda7...487a9fac`). `python -m compileall -q src` exit 0.
-P0/P1 fixes landed: fold-back hole (claimed neighbour refused), `If-Range` on every ranged
-request + `ResourceChanged` restart, strict Content-Range/Length/Encoding validation, redirect
-credential drop (now also applied by the engine to the final URL), single-writer SQLite,
-`shutdown(SHUT_RDWR)`, filename safety, `halve_largest` floor, fsync-before-persist.
-Integration tests also caught two real defects, fixed: `os.fsync` on a read-only handle
-(EBADF at commit) and keep-alive reuse after an unconsumed error body (desynced socket).
-Spike numbers still prove MECHANICS only, not "beats IDM".
-Plan: `plans/am-downloader.plan.md` (931 lines, M0-M5). Deviation: `engine/download.py` is an
-extra orchestrator module not in the plan module map (probe -> part -> workers -> commit,
-restart policy, checkpoints).
+RELEASE CANDIDATE. AM Downloader v0.1.0 builds, runs and downloads correctly.
+Verified by the orchestrator, not taken from a child:
+- `python -m unittest discover -s tests -t .` -> 163 tests, OK (unit + integration, no internet)
+- `dist\AMDownloader\AMDownloader.exe --smoke` -> 0; `dist\AMDownloader-portable.exe --smoke` -> 0
+- both exes downloaded a 32 MiB file from the local test server, `--conns 4`, exit 0, SHA-256 matched
+- sizes: onedir 27 MB, onefile 11.5 MB; `compileall` clean
+Two packaging bugs found and fixed by running the exe (not by reading the build log):
+PyInstaller `--windowed` sets `sys.stdout = None`, which crashed the GUI at startup and the CLI on
+its first print. `_ensure_streams()` now falls back to `os.devnull`.
+Commits: `74c8f95` (engine), `4463097` (GUI + packaging + docs). Branch `main`, tree clean.
 
 ## Next action
-1. GUI (M3) -> packaging (`--onedir` + `--onefile`) -> README/LICENSE polish -> github push.
-2. Optional: replace the fixed `--conns` default with measured per-connection throughput
-   (spike finding: more connections can hurt on an unthrottled host / after HTTP 429).
+1. BLOCKED ON OWNER: create the empty GitHub repo `am-downloader` (or give a token), then
+   `git remote add origin git@github.com:arfan499/am-downloader.git && git push -u origin main`.
+2. Then: attach `dist\AMDownloader-portable.exe` and the onedir zip to a GitHub Release.
+3. Optional polish: socket ResourceWarning at `engine/worker.py:181`; the CLI summary line prints
+   "fetched: 0 B" (display bug only).
 
 ## Stack (DECIDED 2026-12-04, forced by the machine)
 - **Python 3.12 + tkinter/ttk** GUI, stdlib-only engine (threading + http.client), SQLite state,
