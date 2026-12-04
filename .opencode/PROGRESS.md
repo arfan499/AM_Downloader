@@ -16,7 +16,13 @@ Verified by the orchestrator, not taken from a child:
 Two packaging bugs found and fixed by running the exe (not by reading the build log):
 PyInstaller `--windowed` sets `sys.stdout = None`, which crashed the GUI at startup and the CLI on
 its first print. `_ensure_streams()` now falls back to `os.devnull`.
-Commits: `74c8f95` (engine), `4463097` (GUI + packaging + docs). Branch `main`, tree clean.
+Commits: `74c8f95` (engine), `4463097` (GUI + packaging + docs), `201c41f` (memory),
+`18c8b91` (probe 429 retry). Branch `main`, tree clean.
+Release artifacts built from the final engine and re-verified after the last change:
+- `dist\AMDownloader\` (onedir) and `dist\AMDownloader-0.1.0-windows-onedir.zip` (950 entries, zip test clean)
+- `dist\AMDownloader-portable.exe` and `dist\AMDownloader-0.1.0-windows-portable.exe` (11.5 MB)
+Both exes: `--smoke` exit 0, and a 32 MiB download at `--conns 4` exit 0 with SHA-256 match.
+Final suite: 164 tests, OK on two consecutive runs, ~8 s.
 
 ## Next action
 1. BLOCKED ON OWNER: create the empty GitHub repo `am-downloader` (or give a token), then
