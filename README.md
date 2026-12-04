@@ -164,4 +164,5 @@ Designed and developed by **Arfan Mahmood** (Pakistan) — https://github.com/ar
 
 ## Licence
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. The Windows builds embed Python, Tcl/Tk and the PyInstaller bootloader;
+their licences are listed in `THIRD-PARTY-NOTICES.md`.
