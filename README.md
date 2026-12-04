@@ -80,6 +80,46 @@ Against servers that do not throttle per connection, extra connections can be ne
 - Ripping from video sites.
 - macOS and Linux.
 
+## Command line and automation
+
+`amdl` is the same engine without a window, built for scripts and AI agents. It prints one
+JSON object on stdout and sets an exit code, so a caller never has to parse prose.
+
+```
+amdl URL -o out.bin --conns 32 --json
+```
+
+```json
+{"ok": true, "url": "...", "path": "C:\\...\\out.bin", "bytes": 16777216,
+ "sha256": "54f36cdc...", "elapsed": 0.344, "max_connections": 32,
+ "auto_tune": true, "restarts": 0, "exit_code": 0}
+```
+
+Failures answer in the same shape, never with a traceback on stdout:
+
+```json
+{"ok": false, "stage": "probe", "error": "...", "url": "...", "exit_code": 1}
+```
+
+Exit codes: `0` downloaded and verified, `1` failed, `2` bad arguments, `130` paused
+(resumable with `--resume`).
+
+Useful flags:
+
+| Flag | Meaning |
+|---|---|
+| `--json` | one JSON object on stdout; progress suppressed |
+| `--json-progress` | with `--json`, one JSON progress line per second on stderr |
+| `--conns N` | ceiling for parallel connections (1-999, default 8) |
+| `--no-auto` | use exactly `--conns` instead of tuning from measured throughput |
+| `--resume` | continue a paused/crashed download recorded in the state database |
+| `--header "Name: value"` | extra request header, repeatable |
+| `--auth user:pass` | HTTP Basic credentials |
+| `--rate-limit 2M` | cap total throughput |
+| `--db PATH` | state database location |
+
+From a source checkout, `python -m amdownloader.cli ...` is the same program.
+
 ## Development
 
 Run the test suite (no internet access needed, all network tests use the bundled local server):

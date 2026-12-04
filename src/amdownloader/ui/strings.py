@@ -56,6 +56,7 @@ TEXT: dict[str, str] = {    # window
     "settings_folder": "Default folder:",
     "settings_conns": "Connections per download:",
     "settings_concurrent": "Simultaneous downloads:",
+    "settings_auto_conns": "Choose automatically (up to the limit)",
     "settings_clipboard": "Watch the clipboard for URLs",
     "settings_theme": "Theme:",
     "settings_theme_light": "Light",

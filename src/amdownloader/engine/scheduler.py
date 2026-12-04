@@ -148,6 +148,18 @@ class SegmentScheduler:
         with self._cond:
             self._cond.notify_all()
 
+    def expand(self, limit: int) -> None:
+        """Raise (or lower) the number of workers allowed to hold segments.
+
+        Used by the auto-tuner: raising it lets a freshly spawned worker claim work
+        immediately, lowering it makes retiring workers exit on their next ``acquire``.
+        """
+        limit = max(1, int(limit))
+        with self._cond:
+            self.max_workers = limit
+            self.allowed_workers = limit
+            self._cond.notify_all()
+
     def dial_down(self, worker_id: int) -> bool:
         """Halve the allowed worker count; return ``True`` if *worker_id* must retire."""
         with self._cond:

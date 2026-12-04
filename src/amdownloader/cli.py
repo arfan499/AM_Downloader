@@ -9,12 +9,14 @@ Prints live progress on one line and, on success, the SHA-256 of the finished fi
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from amdownloader import __version__
 from amdownloader.engine.download import (
     DownloadEngine,
     DownloadResult,
@@ -74,7 +76,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", default=".",
                         help="destination file, or a directory (default: .)")
     parser.add_argument("--conns", type=int, default=8,
-                        help="maximum parallel connections (1-64, default 8)")
+                        help="maximum parallel connections (1-999, default 8)")
+    parser.add_argument("--no-auto", action="store_true",
+                        help="use exactly --conns instead of tuning from measured throughput")
     parser.add_argument("--resume", action="store_true",
                         help="resume the recorded download for this URL+destination")
     parser.add_argument("--restart", action="store_true",
@@ -91,6 +95,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-segment-mb", type=float, default=2.0,
                         help="minimum segment size in MiB (default 2)")
     parser.add_argument("--quiet", action="store_true", help="only print the final line")
+    parser.add_argument("--json", action="store_true",
+                        help="print one JSON object on stdout (machine/agent use); "
+                             "progress goes to stderr and is suppressed unless --json-progress")
+    parser.add_argument("--json-progress", action="store_true",
+                        help="with --json, also emit one JSON progress object per second on stderr")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
 
@@ -124,8 +134,8 @@ def _load_resume_tasks(repository: DownloadRepository,
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    if not 1 <= args.conns <= 64:
-        print("--conns must be between 1 and 64", file=sys.stderr)
+    if not 1 <= args.conns <= 999:
+        print("--conns must be between 1 and 999", file=sys.stderr)
         return 2
     try:
         headers = _parse_headers(args.header)
@@ -143,7 +153,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         repository.recover()
 
-        plan = probe(args.url, headers=headers, auth=auth, timeout=args.timeout)
+        plan = None
+        try:
+            plan = probe(args.url, headers=headers, auth=auth, timeout=args.timeout)
+        except (DownloadError, OSError) as exc:
+            # Failures before the engine exists must still answer in the format the caller
+            # asked for: an agent parsing stdout cannot use a traceback on stderr.
+            if args.json:
+                print(json.dumps({"ok": False, "stage": "probe", "error": str(exc),
+                                  "url": args.url, "exit_code": 1}))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 1
         dest = resolve_output(args.output, plan.filename)
         download_id = download_id_for(args.url, dest)
         existing = repository.get_download(download_id)
@@ -191,6 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = RepositoryProgressStore(repository, download_id)
         config = EngineConfig(
             url=args.url, dest=dest, conns=args.conns, headers=headers, auth=auth,
+            auto_tune=not args.no_auto,
             rate_limit=rate_limit, timeout=args.timeout,
             min_segment_bytes=int(args.min_segment_mb * 1024 * 1024))
         engine = DownloadEngine(
@@ -202,6 +224,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         last = [0.0]
 
         def callback(progress: EngineProgress) -> None:
+            if args.json:
+                if not args.json_progress:
+                    return
+                now = time.monotonic()
+                if now - last[0] < 1.0:
+                    return
+                last[0] = now
+                print(json.dumps({
+                    "event": "progress",
+                    "downloaded": progress.downloaded,
+                    "total": progress.total,
+                    "speed": round(progress.speed, 1),
+                    "connections": progress.active_workers,
+                }), file=sys.stderr, flush=True)
+                return
             _print_progress(progress, args.quiet, last)
 
         engine.progress_callback = callback
@@ -216,21 +253,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 130
         except (DownloadError, OSError) as exc:
             repository.update_state(download_id, "failed", str(exc))
-            if not args.quiet:
+            if not args.quiet and not args.json:
                 sys.stdout.write("\n")
-            print(f"error: {exc}", file=sys.stderr)
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc), "url": args.url,
+                                  "exit_code": 1}))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
             return 1
 
         if not result.complete:
             repository.update_state(download_id, "paused")
-            if not args.quiet:
+            if not args.quiet and not args.json:
                 sys.stdout.write("\n")
-            print(f"paused after {format_bytes(result.fetched_bytes)}", file=sys.stderr)
+            if args.json:
+                print(json.dumps({"ok": False, "paused": True, "url": args.url,
+                                  "fetched_bytes": result.fetched_bytes,
+                                  "path": str(result.path), "exit_code": 130}))
+            else:
+                print(f"paused after {format_bytes(result.fetched_bytes)}", file=sys.stderr)
             return 130
 
         repository.update_state(download_id, "complete")
-        if not args.quiet:
+        if not args.json and not args.quiet:
             sys.stdout.write("\n")
+        if args.json:
+            print(json.dumps({
+                "ok": True,
+                "url": args.url,
+                "path": str(result.path),
+                "bytes": result.size,
+                "sha256": result.sha256,
+                "elapsed": round(result.elapsed, 3),
+                "fetched_bytes": result.fetched_bytes,
+                "max_connections": config.conns,
+                "auto_tune": config.auto_tune,
+                "restarts": result.restarts,
+                "exit_code": 0,
+            }))
+            return 0
         print(f"SHA-256: {result.sha256}")
         print(f"Path: {result.path}")
         print(f"Bytes: {result.size}")

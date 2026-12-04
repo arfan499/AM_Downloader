@@ -160,6 +160,11 @@ class DownloadController:
     def set_max_concurrent(self, value: int) -> None:
         self._commands.put(("max_concurrent", int(value)))
 
+    def apply_settings(self, settings: Settings) -> None:
+        """Adopt new settings without a restart (the dialog saves, then calls this)."""
+        self._settings = settings.normalized()
+        self._commands.put(("max_concurrent", self._settings.max_concurrent))
+
     def list(self) -> list[DownloadView]:
         """Return the current snapshot rows in insertion order (no database access)."""
         with self._lock:
@@ -503,6 +508,7 @@ class DownloadController:
                 return
             self._post("prepared", link.id, plan, os.fspath(dest))
             config = EngineConfig(url=link.record.url, dest=dest, conns=link.conns,
+                                  auto_tune=self._settings.auto_conns,
                                   part_path=part_path(dest))
             engine = DownloadEngine(
                 config, plan=plan, resume_tasks=link.resume_tasks,

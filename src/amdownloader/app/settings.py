@@ -18,7 +18,7 @@ from amdownloader.util.paths import appdata_dir, default_download_dir
 CONFIG_NAME = "config.json"
 THEMES = ("light", "dark", "auto")
 MIN_CONNS = 1
-MAX_CONNS = 64
+MAX_CONNS = 999
 MIN_CONCURRENT = 1
 MAX_CONCURRENT = 16
 
@@ -32,6 +32,8 @@ class Settings:
     max_concurrent: int = 3
     clipboard_monitor: bool = False
     theme: str = "light"
+    #: Let the engine choose the connection count from measured throughput, up to max_conns.
+    auto_conns: bool = True
 
     def normalized(self) -> "Settings":
         """Return a copy with every field inside its legal range."""
@@ -43,6 +45,7 @@ class Settings:
             max_concurrent=_clamp(self.max_concurrent, MIN_CONCURRENT, MAX_CONCURRENT, 3),
             clipboard_monitor=bool(self.clipboard_monitor),
             theme=theme,
+            auto_conns=bool(self.auto_conns),
         )
 
 

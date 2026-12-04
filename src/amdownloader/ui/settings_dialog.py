@@ -46,6 +46,7 @@ class SettingsDialog:
         self._conns_var = tk.StringVar(value=str(settings.max_conns))
         self._concurrent_var = tk.StringVar(value=str(settings.max_concurrent))
         self._clipboard_var = tk.BooleanVar(value=settings.clipboard_monitor)
+        self._auto_var = tk.BooleanVar(value=settings.auto_conns)
         self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
                                                             TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
@@ -61,6 +62,9 @@ class SettingsDialog:
             row=1, column=0, sticky="w", padx=10, pady=4)
         ttk.Spinbox(self.window, from_=MIN_CONNS, to=MAX_CONNS, width=6,
                     textvariable=self._conns_var).grid(row=1, column=1, sticky="w", pady=4)
+        ttk.Checkbutton(self.window, text=TEXT["settings_auto_conns"],
+                        variable=self._auto_var).grid(row=1, column=2, sticky="w",
+                                                      padx=(8, 10), pady=4)
 
         ttk.Label(self.window, text=TEXT["settings_concurrent"]).grid(
             row=2, column=0, sticky="w", padx=10, pady=4)
@@ -120,6 +124,7 @@ class SettingsDialog:
             max_concurrent=max(MIN_CONCURRENT, min(MAX_CONCURRENT, concurrent)),
             clipboard_monitor=bool(self._clipboard_var.get()),
             theme=theme,
+            auto_conns=bool(self._auto_var.get()),
         ).normalized()
         self._destroy()
 

@@ -420,7 +420,7 @@ class MainWindow:
         self.settings = dialog.result
         self.theme = apply_theme(self.root, self.settings.theme)
         self._configure_tags()
-        self.controller.set_max_concurrent(self.settings.max_concurrent)
+        self.controller.apply_settings(self.settings)
         self._sync_rows()
 
     def _on_double_click(self, event: tk.Event) -> None:

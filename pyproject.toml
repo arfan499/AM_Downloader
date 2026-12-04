@@ -25,6 +25,9 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/arfan499/AM_Downloader"
 
+[project.scripts]
+amdl = "amdownloader.cli:main"
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 

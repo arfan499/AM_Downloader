@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
+from amdownloader.engine.autotune import STARTING_CONNS, choose_workers
 from amdownloader.engine.errors import (
     PermanentError,
     RangeIgnored,
@@ -48,6 +49,8 @@ from amdownloader.fs.partfile import PartFile
 from amdownloader.util.paths import part_path as default_part_path
 
 PROGRESS_INTERVAL = 0.2
+#: How often the auto-tuner re-decides the connection count.
+TUNE_INTERVAL = 2.0
 
 
 class ProgressStore(Protocol):
@@ -93,6 +96,8 @@ class EngineConfig:
     url: str
     dest: Path
     conns: int = 8
+    #: Let the engine pick the actual count from measured throughput, up to ``conns``.
+    auto_tune: bool = True
     headers: Mapping[str, str] = field(default_factory=dict)
     auth: tuple[str, str] | None = None
     rate_limit: float | None = None
@@ -293,16 +298,22 @@ class DownloadEngine:
         if plan.size is None:
             raise ValueError("worker mode requires a known size")
         request_headers, request_auth = self._request_credentials(plan)
-        worker_count = 1 if single_stream else max(1, self._connections(plan))
+        cap = 1 if single_stream else max(1, self._connections(plan))
+        if single_stream:
+            worker_count = 1
+        elif self.config.auto_tune:
+            worker_count = max(1, min(cap, STARTING_CONNS))
+        else:
+            worker_count = cap
         scheduler = SegmentScheduler(
             tasks, max_workers=worker_count, size=plan.size,
             min_segment_bytes=1 if single_stream else self.config.min_segment_bytes,
             idle_timeout=self.config.idle_timeout, fold_after=self.config.fold_after)
         limiter = (TokenBucket(self.config.rate_limit)
                    if self.config.rate_limit and self.config.rate_limit > 0 else None)
-        workers: list[ConnectionWorker] = []
-        for index in range(worker_count):
-            worker = ConnectionWorker(
+
+        def make_worker(index: int) -> ConnectionWorker:
+            return ConnectionWorker(
                 worker_id=index,
                 url=plan.final_url,
                 scheduler=scheduler,
@@ -317,7 +328,9 @@ class DownloadEngine:
                 retry_base=self.config.retry_base,
                 retry_cap=self.config.retry_cap,
             )
-            workers.append(worker)
+
+        workers: list[ConnectionWorker] = [make_worker(index)
+                                           for index in range(worker_count)]
         with self._workers_lock:
             self._workers = workers
         threads = [threading.Thread(target=worker.run, name=f"amdl-worker-{index}",
@@ -330,6 +343,10 @@ class DownloadEngine:
         last_flushed_bytes = scheduler.downloaded()
         last_speed_time = self._started
         last_speed_bytes = 0
+        last_tune = time.monotonic()
+        best_speed = 0.0
+        dial_downs_at_tune = scheduler.dial_downs
+        speed = 0.0
         try:
             while True:
                 if scheduler.error is not None:
@@ -354,6 +371,27 @@ class DownloadEngine:
                                         scheduler.active_workers())
                     last_speed_time = now
                     last_speed_bytes = downloaded
+                if (self.config.auto_tune and not single_stream
+                        and now - last_tune >= TUNE_INTERVAL):
+                    best_speed = max(best_speed, speed)
+                    target = choose_workers(
+                        current=len(workers), cap=cap, speed=speed, best_speed=best_speed,
+                        rate_limited=scheduler.dial_downs > dial_downs_at_tune)
+                    dial_downs_at_tune = scheduler.dial_downs
+                    last_tune = now
+                    if target != len(workers):
+                        scheduler.expand(target)
+                        while len(workers) < target:
+                            index = len(workers)
+                            worker = make_worker(index)
+                            workers.append(worker)
+                            thread = threading.Thread(target=worker.run,
+                                                      name=f"amdl-worker-{index}",
+                                                      daemon=True)
+                            threads.append(thread)
+                            thread.start()
+                        with self._workers_lock:
+                            self._workers = list(workers)
                 scheduler.fold_stale()
                 if self.stop_event.wait(self.config.progress_every):
                     continue
