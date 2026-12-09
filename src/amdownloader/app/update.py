@@ -18,10 +18,15 @@ route (:func:`resolve_proxy`), retries that route with resume/backoff, and on ex
 fails over once to the alternative route (direct <-> proxy) before giving up. The whole
 transfer never touches Tk: callers run it on a worker thread and pass ``progress`` /
 ``cancel``.
+
+Proxy kinds: HTTP/HTTPS proxies are CONNECT-tunnelled through :mod:`http.client`; SOCKS4,
+SOCKS4a and SOCKS5 proxies are dialled through :mod:`amdownloader.util.proxy`, and a socks
+route never falls back to a direct connection (the proxy *is* the user's only path out).
 """
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -41,9 +46,16 @@ from pathlib import Path
 from typing import Callable
 
 from amdownloader import __version__
-from amdownloader.engine.httpc import ProxyConfig, _parse_proxy, proxy_from_env
+from amdownloader.engine.httpc import proxy_from_env
+from amdownloader.util import proxy as proxy_util
+from amdownloader.util import secrets
 from amdownloader.util.paths import appdata_dir
 from amdownloader.util.urlutil import resolve_redirect, split_url, strip_credentials
+
+# ``ProxyError`` is this module's name for the util.proxy failure: the endpoint could not
+# be parsed, or the proxy refused or could not be reached. It subclasses OSError, so the
+# transport treats it as a connect failure and fails over.
+ProxyError = proxy_util.ProxyError
 
 RELEASES_API = "https://api.github.com/repos/arfan499/AM_Downloader/releases/latest"
 USER_AGENT = f"AMDownloader/{__version__}"
@@ -166,22 +178,33 @@ def parse_release(payload: dict) -> Release:
     )
 
 
-def _opener_for(proxy: ProxyConfig | None) -> urllib.request.OpenerDirector:
-    """A urllib opener that either uses *proxy* (CONNECT tunnelled) or bypasses everything."""
+def _opener_for(proxy: proxy_util.ProxyEndpoint | None) -> urllib.request.OpenerDirector:
+    """A urllib opener that dials *proxy* through the shared proxy layer, or bypasses everything.
+
+    The API check is a small one-shot request, so urllib is fine here — but it must not
+    re-implement proxy dialling: :func:`amdownloader.util.proxy.opener_for` gives the same
+    CONNECT-tunnelled HTTP proxy behaviour as the raw transport below (and the same
+    proxy-bypass for ``no_proxy`` hosts), and for a socks endpoint it routes the sockets
+    through the same ``socket.socket`` subclass :meth:`transport_fetch` uses.
+    """
     if proxy is None:
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    target = f"http://{proxy.host}:{proxy.port}"
-    return urllib.request.build_opener(urllib.request.ProxyHandler({"http": target,
-                                                                    "https": target}))
+    return proxy_util.opener_for(proxy)
 
 
 def check(timeout: float = 10.0, proxy_setting: str = "",
-          environ: Mapping[str, str] | None = None) -> Release | None:
-    """Ask GitHub for the latest release. Returns None when offline or rate-limited."""
+          environ: Mapping[str, str] | None = None,
+          proxy_password: str = "") -> Release | None:
+    """Ask GitHub for the latest release. Returns None when offline or rate-limited.
+
+    ``proxy_setting``/``proxy_password`` are the persisted proxy fields, the password already
+    unprotected by the settings load (or a ``dpapi:`` value, unprotected here).
+    """
     request = urllib.request.Request(RELEASES_API, headers={
         "User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
     try:
-        with _opener_for(resolve_proxy(RELEASES_API, proxy_setting, environ)).open(
+        with _opener_for(resolve_proxy(RELEASES_API, proxy_setting, environ,
+                                       secrets.unprotect(proxy_password))).open(
                 request, timeout=timeout) as response:
             return parse_release(json.loads(response.read().decode("utf-8")))
     except Exception:
@@ -263,13 +286,14 @@ def _read_wininet() -> tuple[bool, str | None]:
     return bool(int(enable or 0)), (str(server).strip() if server else None)
 
 
-def _wininet_proxy(*, ignore_enable: bool = False) -> ProxyConfig | None:
-    """The Windows system proxy, or None.
+def _wininet_proxy(*, ignore_enable: bool = False) -> proxy_util.ProxyEndpoint | None:
+    """The Windows system proxy as an HTTP endpoint, or None.
 
     ``ignore_enable`` reads ``ProxyServer`` even when ``ProxyEnable`` is 0. The primary
     resolution honours the flag (an explicitly disabled proxy is not a proxy); the fallback
     discovery ignores it, because a disabled system proxy is exactly the route that saves a
-    user whose direct path to the CDN is blocked.
+    user whose direct path to the CDN is blocked. WinINET stores no credentials, so the
+    endpoint is anonymous.
     """
     enabled, server = _read_wininet()
     if not server:
@@ -280,16 +304,50 @@ def _wininet_proxy(*, ignore_enable: bool = False) -> ProxyConfig | None:
     if not host:
         return None
     try:
-        return _parse_proxy(host)
+        return proxy_util.parse_spec(host)
     except ValueError:
         return None
 
 
-def _setting_mode(setting: str) -> object:
-    """Interpret the persisted proxy field -> ``"auto"``, ``"direct"`` or a ProxyConfig.
+def _endpoint_from_httpc(config: object) -> proxy_util.ProxyEndpoint | None:
+    """Coerce whatever :func:`proxy_from_env` hands back into a :class:`ProxyEndpoint`.
 
-    A malformed explicit value degrades to auto rather than crashing the update path; the
-    settings dialog is the place that rejects it for the user with a clear message.
+    The engine's env resolution still returns ``httpc.ProxyConfig`` (host, port, a raw
+    ``Basic <b64>`` auth header). The update path speaks :mod:`amdownloader.util.proxy`
+    endpoints, so decode the header back into credentials here; anything already an endpoint
+    (or ``None``) passes through untouched, which also keeps the function honest if the
+    engine migrates later.
+    """
+    if config is None or isinstance(config, proxy_util.ProxyEndpoint):
+        return config  # type: ignore[return-value]
+    header = getattr(config, "auth_header", None)
+    username: str | None = None
+    password: str | None = None
+    if isinstance(header, str) and header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8", "strict")
+        except (ValueError, UnicodeDecodeError):
+            decoded = ""
+        if decoded:
+            username, _, password = decoded.partition(":")
+            username = username or None
+    return proxy_util.ProxyEndpoint(
+        kind="http",
+        host=str(getattr(config, "host", "")),
+        port=int(getattr(config, "port", 0) or 0),
+        username=username,
+        password=password,
+    )
+
+
+def _setting_mode(setting: str, proxy_password: str = "") -> object:
+    """Interpret the persisted proxy field -> ``"auto"``, ``"direct"`` or a ProxyEndpoint.
+
+    *proxy_password* is the separately stored (encrypted at rest) password: it is applied to
+    the parsed endpoint only when the spec itself carries no password, so an inline
+    ``socks5://u:p@host`` always wins over the stored field. A malformed explicit value
+    degrades to auto rather than crashing the update path; the settings dialog is the place
+    that rejects it for the user with a clear message.
     """
     text = (setting or "").strip()
     if not text:
@@ -301,71 +359,83 @@ def _setting_mode(setting: str) -> object:
     if any(character.isspace() for character in text):
         return "auto"
     try:
-        return _parse_proxy(text)
+        endpoint = proxy_util.parse_spec(text)
     except ValueError:
         return "auto"
+    if endpoint is proxy_util.DIRECT:
+        return "direct"
+    if proxy_password and endpoint is not None and endpoint.username is not None \
+            and not endpoint.password:
+        endpoint = proxy_util.ProxyEndpoint(
+            kind=endpoint.kind, host=endpoint.host, port=endpoint.port,
+            username=endpoint.username, password=proxy_password)
+    return endpoint
 
 
 def resolve_proxy(url: str, setting: str = "",
-                  environ: Mapping[str, str] | None = None) -> ProxyConfig | None:
+                  environ: Mapping[str, str] | None = None,
+                  proxy_password: str = "") -> proxy_util.ProxyEndpoint | None:
     """The proxy to *try first* for *url*, resolved as explicit > env > WinINET > direct.
 
-    ``setting`` is the persisted field (""=auto, "direct"=never, or a proxy URL). Returns
-    None for a direct route.
+    ``setting`` is the persisted field (""=auto, "direct"=never, or a proxy URL) and
+    ``proxy_password`` its separately stored password. Returns None for a direct route.
     """
-    mode = _setting_mode(setting)
+    mode = _setting_mode(setting, proxy_password)
     if mode == "direct":
         return None
-    if isinstance(mode, ProxyConfig):
+    if isinstance(mode, proxy_util.ProxyEndpoint):
         return mode
-    env_proxy = proxy_from_env(url, environ)
+    env_proxy = _endpoint_from_httpc(proxy_from_env(url, environ))
     if env_proxy is not None:
         return env_proxy
     return _wininet_proxy()
 
 
 def routes_for(url: str, setting: str = "",
-               environ: Mapping[str, str] | None = None) -> list[ProxyConfig | None]:
+               environ: Mapping[str, str] | None = None,
+               proxy_password: str = "") -> list[proxy_util.ProxyEndpoint | None]:
     """The ordered routes to attempt: the resolved route then one alternative.
 
-    * explicit proxy URL -> proxy then direct
+    * explicit proxy URL -> proxy then direct, except a socks-kind proxy, which gets *only*
+      the proxy route: a socks user's machine often has no direct path at all, and a direct
+      fallback there silently leaks the request the proxy was meant to carry.
     * explicit ``direct`` -> direct only (the user's choice is honoured, no sneaky fallback)
     * auto -> primary (env / WinINET-enabled / direct) then the alternative. When auto
       resolved to direct, the alternative is the WinINET ``ProxyServer`` even if disabled,
       which is the machine the owner reported: blocked direct CDN, a local proxy works.
     """
-    mode = _setting_mode(setting)
+    mode = _setting_mode(setting, proxy_password)
     if mode == "direct":
         return [None]
-    if isinstance(mode, ProxyConfig):
+    if isinstance(mode, proxy_util.ProxyEndpoint):
+        if mode.kind != "http":
+            return [mode]
         return _dedupe([mode, None])
-    primary = proxy_from_env(url, environ) or _wininet_proxy()
+    primary = _endpoint_from_httpc(proxy_from_env(url, environ)) or _wininet_proxy()
     if primary is not None:
         return _dedupe([primary, None])
     fallback = _wininet_proxy(ignore_enable=True)
     return _dedupe([None, fallback]) if fallback is not None else [None]
 
 
-def _dedupe(items: list[ProxyConfig | None]) -> list[ProxyConfig | None]:
-    seen: list[ProxyConfig | None] = []
+def _dedupe(items: list[proxy_util.ProxyEndpoint | None]
+            ) -> list[proxy_util.ProxyEndpoint | None]:
+    seen: list[proxy_util.ProxyEndpoint | None] = []
     for item in items:
         if item not in seen:
             seen.append(item)
     return seen
 
 
-def _route_label(proxy: ProxyConfig | None) -> str:
-    """A password-free description of a route for status text and logs."""
+def _route_label(proxy: proxy_util.ProxyEndpoint | None) -> str:
+    """A password-free description of a route for status text and logs.
+
+    ``display`` is ``kind://host:port`` with no userinfo, so credentials (username included)
+    can never leak into an error message or the update log.
+    """
     if proxy is None:
         return "direct"
-    user = f"{_redact_user(proxy)}@" if proxy.auth_header else ""
-    return f"{user}{proxy.host}:{proxy.port}"
-
-
-def _redact_user(proxy: ProxyConfig) -> str:
-    # The auth header is "Basic <b64>"; we only ever surface that a proxy is authenticated,
-    # never the credentials, so a fixed marker is enough and keeps the password out.
-    return "auth"
+    return proxy.display
 
 
 def redact_proxy_url(url: str) -> str:
@@ -379,9 +449,11 @@ def redact_proxy_url(url: str) -> str:
 def validate_proxy_setting(setting: str) -> str | None:
     """Return None when *setting* is a usable proxy field, else a short reason.
 
-    Empty (auto), ``direct``/``none``, and any URL :func:`amdownloader.engine.httpc`
-    understands are valid. The settings dialog calls this to reject bad input before saving;
-    the download path itself treats a bad value as auto, so this never blocks a running app.
+    Empty (auto), ``direct``/``none``, and any spec :mod:`amdownloader.util.proxy`
+    understands (http, https, socks4, socks4a, socks5, optionally with credentials) are
+    valid. The settings dialog calls this to reject bad input before saving; the download
+    path itself treats a bad value as auto, so this never blocks a running app. The reason
+    never repeats a password the user typed into a URL.
     """
     text = (setting or "").strip()
     if not text or text.lower() in (PROXY_DIRECT, "none"):
@@ -389,9 +461,9 @@ def validate_proxy_setting(setting: str) -> str | None:
     if any(character.isspace() for character in text):
         return "proxy must not contain spaces"
     try:
-        _parse_proxy(text)
+        proxy_util.parse_spec(text)
     except ValueError as exc:
-        return str(exc)
+        return f"Invalid proxy: {exc}"
     return None
 
 
@@ -457,16 +529,28 @@ class _StreamResponse:
 Transport = Callable[..., _StreamResponse]
 
 
-def _open_connection(parts, proxy: ProxyConfig | None, ssl_context: ssl.SSLContext,
+def _open_connection(parts, proxy: proxy_util.ProxyEndpoint | None,
+                    ssl_context: ssl.SSLContext,
                     connect_timeout: float, stall_timeout: float) -> http.client.HTTPConnection:
     """Open and connect one socket honouring *proxy*, with a short connect then a stall read
-    timeout. Mirrors :mod:`amdownloader.engine.httpc`'s CONNECT tunnelling without the
-    keep-alive state machine, which a one-shot download does not need."""
-    if parts.scheme == "https":
+    timeout.
+
+    An ``http``-kind endpoint CONNECT-tunnels through :mod:`http.client` (mirrors
+    :mod:`amdownloader.engine.httpc` without the keep-alive state machine, which a one-shot
+    download does not need). Every other kind (https proxy, socks4, socks4a, socks5) is dialled
+    by :func:`amdownloader.util.proxy.tunneled_connection`, which performs the SOCKS handshake
+    and wraps TLS around the tunnel with the ORIGIN host as SNI.
+    """
+    if proxy is not None and proxy.kind != "http":
+        conn = proxy_util.tunneled_connection(parts, proxy, timeout=connect_timeout,
+                                              ssl_context=ssl_context)
+    elif parts.scheme == "https":
         if proxy is not None:
             conn = http.client.HTTPSConnection(proxy.host, proxy.port,
                                                timeout=connect_timeout, context=ssl_context)
-            conn.set_tunnel(parts.host, parts.port, headers=proxy.authorization())
+            auth = proxy.auth_header
+            conn.set_tunnel(parts.host, parts.port,
+                            headers={"Proxy-Authorization": auth} if auth else {})
         else:
             conn = http.client.HTTPSConnection(parts.host, parts.port,
                                                timeout=connect_timeout, context=ssl_context)
@@ -496,14 +580,20 @@ def _open_connection(parts, proxy: ProxyConfig | None, ssl_context: ssl.SSLConte
     return conn
 
 
-def _request_target(parts, proxy: ProxyConfig | None) -> str:
-    if proxy is not None and parts.scheme == "http":
+def _request_target(parts, proxy: proxy_util.ProxyEndpoint | None) -> str:
+    """Absolute-form only for a plain HTTP proxy forwarding an http:// request; otherwise
+    origin-form — a tunnel (CONNECT or SOCKS) already points at the destination."""
+    if proxy is not None and proxy.kind == "http" and parts.scheme == "http":
         return parts.absolute()
     return parts.request_target
 
 
 def _is_connect_failure(exc: BaseException) -> bool:
     """True when *exc* means the socket was never usable (so the route should be swapped)."""
+    if isinstance(exc, ProxyError):
+        # The SOCKS/CONNECT handshake failed (dead proxy, refused, bad credentials): the
+        # route never carried a byte, so it is a connect failure even without an errno.
+        return True
     if isinstance(exc, (ConnectionRefusedError, socket.timeout, TimeoutError)):
         return True
     if isinstance(exc, urllib.error.URLError):
@@ -522,7 +612,8 @@ def _is_connect_failure(exc: BaseException) -> bool:
     return False
 
 
-def transport_fetch(url: str, *, proxy: ProxyConfig | None = None, method: str = "GET",
+def transport_fetch(url: str, *, proxy: proxy_util.ProxyEndpoint | None = None,
+                    method: str = "GET",
                     headers: Mapping[str, str] | None = None,
                     connect_timeout: float = CONNECT_TIMEOUT,
                     stall_timeout: float = STALL_TIMEOUT,
@@ -652,7 +743,7 @@ def _backoff_sleep(sleep: Callable[[float], None], attempt: int, base: float,
     sleep(min(cap, base * (2 ** max(0, attempt - 1))))
 
 
-def _attempt_route(url: str, destination: Path, *, proxy: ProxyConfig | None,
+def _attempt_route(url: str, destination: Path, *, proxy: proxy_util.ProxyEndpoint | None,
                    transport: Transport, progress: Callable[[int, int | None], None] | None,
                    cancel: threading.Event | None, end: int | None,
                    connect_timeout: float, stall_timeout: float,
@@ -724,10 +815,14 @@ def _attempt_route(url: str, destination: Path, *, proxy: ProxyConfig | None,
         return
 
 
-def _combine_failures(failures: list[tuple[ProxyConfig | None, UpdateDownloadError]]
-                      ) -> UpdateDownloadError:
+def _combine_failures(failures: list[tuple[proxy_util.ProxyEndpoint | None,
+                                           UpdateDownloadError]]) -> UpdateDownloadError:
     phases = {error.phase for _, error in failures}
     detail = "; ".join(f"{_route_label(route)}: {error}" for route, error in failures)
+    if failures and all(route is not None for route, _ in failures):
+        # A socks-only route set never tries direct, so say so: "it also failed directly"
+        # would be a lie, and the user needs to know the proxy is the only path attempted.
+        detail += " (no direct route was attempted)"
     if "connect" in phases:
         return UpdateConnectError(detail)
     if "size" in phases:
@@ -737,6 +832,7 @@ def _combine_failures(failures: list[tuple[ProxyConfig | None, UpdateDownloadErr
 
 def download(url: str, destination: Path, *, proxy_setting: str = "",
              environ: Mapping[str, str] | None = None,
+             proxy_password: str = "",
              progress: Callable[[int, int | None], None] | None = None,
              cancel: threading.Event | None = None,
              end: int | None = None,
@@ -755,14 +851,17 @@ def download(url: str, destination: Path, *, proxy_setting: str = "",
     ``(bytes_done, total_or_None)`` on the calling thread; ``cancel`` is an
     :class:`threading.Event` checked between reads. ``end`` requests only the first *end*
     bytes (used by the bounded live smoke and by tests). ``timeout`` is accepted for the old
-    single-shot signature and maps to the per-read stall timeout.
+    single-shot signature and maps to the per-read stall timeout. ``proxy_password`` is the
+    separately stored password for ``proxy_setting`` (plaintext, or a ``dpapi:`` protected
+    value, which is unprotected here).
     """
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if timeout is not None:
         stall_timeout = timeout
-    failures: list[tuple[ProxyConfig | None, UpdateDownloadError]] = []
-    for route in routes_for(url, proxy_setting, environ):
+    proxy_password = secrets.unprotect(proxy_password)
+    failures: list[tuple[proxy_util.ProxyEndpoint | None, UpdateDownloadError]] = []
+    for route in routes_for(url, proxy_setting, environ, proxy_password):
         try:
             _attempt_route(url, destination, proxy=route, transport=transport,
                            progress=progress, cancel=cancel, end=end,
@@ -904,6 +1003,7 @@ def _download_target(portable: bool) -> Path:
 
 def prepare(release: Release, *, proxy_setting: str = "",
             environ: Mapping[str, str] | None = None,
+            proxy_password: str = "",
             progress: Callable[[int, int | None], None] | None = None,
             cancel: threading.Event | None = None,
             **download_kwargs: object) -> tuple[bool, Path, Path]:
@@ -918,7 +1018,8 @@ def prepare(release: Release, *, proxy_setting: str = "",
     if downloaded.exists():
         downloaded.unlink()
     download(url, downloaded, proxy_setting=proxy_setting, environ=environ,
-             progress=progress, cancel=cancel, **download_kwargs)
+             proxy_password=proxy_password, progress=progress, cancel=cancel,
+             **download_kwargs)
     return portable, downloaded, Path(sys.executable)
 
 
@@ -940,6 +1041,7 @@ def launch_swap(portable: bool, downloaded: Path, target_exe: Path) -> str:
 
 def apply(release: Release, *, proxy_setting: str = "",
           environ: Mapping[str, str] | None = None,
+          proxy_password: str = "",
           progress: Callable[[int, int | None], None] | None = None,
           cancel: threading.Event | None = None) -> str:
     """Download the right artifact and schedule the swap.
@@ -950,7 +1052,8 @@ def apply(release: Release, *, proxy_setting: str = "",
     the synchronous path for the CLI and any existing caller.
     """
     portable, downloaded, target = prepare(
-        release, proxy_setting=proxy_setting, environ=environ, progress=progress, cancel=cancel)
+        release, proxy_setting=proxy_setting, environ=environ,
+        proxy_password=proxy_password, progress=progress, cancel=cancel)
     return launch_swap(portable, downloaded, target)
 
 

@@ -81,12 +81,13 @@ def queue_is_busy(views) -> bool:
 
 
 def _auto_update_worker(release, results, proxy_setting: str,
-                        cancel: threading.Event) -> None:
+                        cancel: threading.Event, proxy_password: str = "") -> None:
     """Download a ready update off the Tk thread and marshal events onto ``results``.
 
     A module-level function so the thread target can never capture the window (and with it
     Tkinter): it talks to the UI only through the queue of tuples consumed by
-    ``MainWindow._poll_update_result``.
+    ``MainWindow._poll_update_result``.  Both proxy fields arrive as plain strings, captured by
+    the caller on the Tk thread.
     """
     last_tick = 0.0
 
@@ -101,6 +102,7 @@ def _auto_update_worker(release, results, proxy_setting: str,
 
     try:
         handoff = update.prepare(release, proxy_setting=proxy_setting,
+                                 proxy_password=proxy_password,
                                  progress=progress, cancel=cancel)
     except Exception as exc:  # noqa: BLE001 - surfaced on the Tk thread, never re-raised
         results.put(("error", exc))
@@ -602,12 +604,17 @@ class MainWindow:
     def _check_updates_on_start(self) -> None:
         """One quiet check at launch; a newer release then downloads automatically."""
         results = self._update_results
+        # Captured here, on the Tk thread: the worker below must not hold the window (or read
+        # settings) while it runs, and the check itself needs the proxy to reach GitHub at all.
+        proxy_setting = self.settings.proxy
+        proxy_password = self.settings.proxy_password
 
         def worker() -> None:
             try:
                 from amdownloader.app import update as update_mod
 
-                release = update_mod.check(timeout=6.0)
+                release = update_mod.check(timeout=6.0, proxy_setting=proxy_setting,
+                                           proxy_password=proxy_password)
             except Exception as exc:  # pragma: no cover - offline is normal
                 results.put(("error", exc))
                 return
@@ -668,6 +675,7 @@ class MainWindow:
         threading.Thread(
             target=_auto_update_worker,
             args=(release, self._update_results, self.settings.proxy, self._update_cancel),
+            kwargs={"proxy_password": self.settings.proxy_password},
             name=AUTO_UPDATE_THREAD, daemon=True).start()
 
     def _show_auto_progress(self, done: int, total) -> None:
@@ -873,7 +881,8 @@ class MainWindow:
 
     def _on_update(self) -> None:
         dialog = UpdateDialog(self.root, on_install=self.close,
-                              proxy_setting=self.settings.proxy)
+                              proxy_setting=self.settings.proxy,
+                              proxy_password=self.settings.proxy_password)
         self.root.wait_window(dialog.window)
         if self._closed:
             return

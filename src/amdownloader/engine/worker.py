@@ -86,6 +86,7 @@ class ConnectionWorker:
                  retry_cap: float = MAX_DELAY,
                  rng: random.Random | None = None,
                  environ: Mapping[str, str] | None = None,
+                 proxy: str = "", proxy_password: str = "",
                  register_connection=None, unregister_connection=None) -> None:
         self.worker_id = worker_id
         self.url = url
@@ -102,7 +103,11 @@ class ConnectionWorker:
         self.retry_cap = retry_cap
         self.rng = rng or random.Random()
         self.stats = WorkerStats()
-        self.connection = HttpConnection(timeout=timeout, environ=environ)
+        # One HttpConnection for the worker's whole life.  It carries the resolved proxy, so every
+        # reconnect inside _run_task (which reuses this same instance via _connection_for) stays on
+        # the configured route.  ``proxy=""`` preserves the old environment-only behaviour exactly.
+        self.connection = HttpConnection(timeout=timeout, environ=environ,
+                                         proxy=proxy, proxy_password=proxy_password)
         self.register_connection = register_connection
         self.unregister_connection = unregister_connection
         self._writer: SegmentWriter | None = None

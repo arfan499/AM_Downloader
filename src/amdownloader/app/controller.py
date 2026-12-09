@@ -524,7 +524,9 @@ class DownloadController:
             config = EngineConfig(url=link.record.url, dest=dest, conns=link.conns,
                                   auto_tune=self._settings.auto_conns,
                                   headers=headers or {},
-                                  part_path=part_path(dest))
+                                  part_path=part_path(dest),
+                                  proxy=self._settings.proxy,
+                                  proxy_password=getattr(self._settings, "proxy_password", ""))
             engine = DownloadEngine(
                 config, plan=plan, resume_tasks=link.resume_tasks,
                 expected_etag=link.record.etag if link.resume_tasks else None,

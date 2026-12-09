@@ -13,6 +13,8 @@ import tempfile
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from amdownloader.util import proxy as proxy_util
+from amdownloader.util import secrets
 from amdownloader.util.paths import appdata_dir, default_download_dir
 
 CONFIG_NAME = "config.json"
@@ -45,8 +47,13 @@ class Settings:
     browser_api: bool = True
     api_port: int = 47823
     api_token: str = ""
-    #: Update proxy: "" = auto, "direct" = never proxy, otherwise an http://host:port URL.
+    #: Proxy for downloads and updates: "" = auto, "direct" = never, else a canonical endpoint spec
+    #: (http://, https://, socks4://, socks4a://, socks5:// — optionally with a username).
+    #: Never contains a password; those live in :attr:`proxy_password`.
     proxy: str = ""
+    #: Password for :attr:`proxy`, plaintext in memory, DPAPI-protected on disk by
+    #: :func:`save_settings` (and unprotected again by :func:`load_settings`).
+    proxy_password: str = ""
     #: Automatic self-update: "ask" = download silently, prompt once to restart;
     #: "auto" = download silently and restart by itself when no download is transferring.
     auto_update: str = "ask"
@@ -55,6 +62,7 @@ class Settings:
         """Return a copy with every field inside its legal range."""
         theme = self.theme if self.theme in THEMES else "light"
         folder = self.default_folder or os.fspath(default_download_dir())
+        proxy, proxy_password = _normalize_proxy_pair(self.proxy, self.proxy_password)
         return Settings(
             default_folder=folder,
             max_conns=_clamp(self.max_conns, MIN_CONNS, MAX_CONNS, 64),
@@ -67,7 +75,8 @@ class Settings:
             browser_api=True if self.browser_api is None else bool(self.browser_api),
             api_port=_clamp(self.api_port, 1024, 65535, 47823),
             api_token=str(self.api_token or ""),
-            proxy=_normalize_proxy(self.proxy),
+            proxy=proxy,
+            proxy_password=proxy_password,
             auto_update=_normalize_auto_update(self.auto_update),
         )
 
@@ -80,15 +89,39 @@ def _normalize_auto_update(value: object) -> str:
 
 
 def _normalize_proxy(value: object) -> str:
-    """Trim the proxy field and canonicalise ``direct``/``none``; an explicit URL is kept as
-    typed (a malformed one is rejected in the dialog, not here, so a hand-edited config
-    never crashes startup)."""
+    """Canonical storage form of the proxy field via :func:`amdownloader.util.proxy.normalise_spec`
+    ("" = auto, "direct", or e.g. ``socks5://user@host:1080`` — never a password). A malformed
+    spec is kept as typed: the dialog rejects it for the user, and a hand-edited config must
+    not crash startup or destroy what the owner wrote."""
     text = str(value or "").strip()
     if not text:
         return ""
-    if text.lower() in ("direct", "none"):
-        return "direct"
-    return text
+    try:
+        return proxy_util.normalise_spec(text)
+    except ValueError:
+        return text
+
+
+def _normalize_proxy_pair(setting: object, password: object) -> tuple[str, str]:
+    """Return ``(proxy, proxy_password)`` both in their canonical in-memory shape.
+
+    Rules: auto/direct never carry a password; a spec with an inline password keeps THAT
+    password (the separate field is dropped) while the stored spec is canonicalised without
+    it; a stored ``dpapi:`` value is unprotected here so everything in memory is plaintext,
+    and :func:`save_settings` protects it again. A malformed spec degrades to kept-as-typed
+    with its password preserved, matching :func:`_normalize_proxy`.
+    """
+    text = str(setting or "").strip()
+    pw = secrets.unprotect(str(password or ""))
+    canonical = _normalize_proxy(text)
+    if canonical in ("", "direct"):
+        return canonical, ""
+    try:
+        endpoint = proxy_util.parse_spec(text)
+    except ValueError:
+        return canonical, pw
+    inline = getattr(endpoint, "password", None) or ""
+    return canonical, (inline or pw)
 
 
 def _clamp(value: object, low: int, high: int, fallback: int) -> int:
@@ -148,10 +181,17 @@ def ensure_api_token(settings: Settings,
 
 
 def save_settings(settings: Settings, path: str | os.PathLike[str] | None = None) -> Path:
-    """Atomically write *settings* as JSON and return the file path."""
+    """Atomically write *settings* as JSON and return the file path.
+
+    ``proxy_password`` is DPAPI-protected on the way to disk (per-user, silent); every other
+    field is written verbatim. On a platform without DPAPI :func:`secrets.protect` passes the
+    value through, which is no worse than the plaintext the file held before.
+    """
     target = Path(path) if path is not None else config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(asdict(settings.normalized()), indent=2, ensure_ascii=False) + "\n"
+    payload_dict = asdict(settings.normalized())
+    payload_dict["proxy_password"] = secrets.protect(str(payload_dict.get("proxy_password") or ""))
+    payload = json.dumps(payload_dict, indent=2, ensure_ascii=False) + "\n"
     descriptor, temporary = tempfile.mkstemp(prefix="config-", suffix=".tmp",
                                              dir=os.fspath(target.parent))
     try:

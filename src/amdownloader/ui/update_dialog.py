@@ -41,9 +41,13 @@ def headline_for(exc: BaseException) -> str:
 class UpdateDialog:
     """Modal window; performs the check and the download on worker threads."""
 
-    def __init__(self, parent: tk.Misc, on_install, proxy_setting: str = "") -> None:
+    def __init__(self, parent: tk.Misc, on_install, proxy_setting: str = "",
+                 proxy_password: str = "") -> None:
         self._on_install = on_install
         self._proxy_setting = proxy_setting
+        # Read once, on the Tk thread: the worker threads below must never reach into the
+        # dialog's settings object while they run.
+        self._proxy_password = proxy_password
         self._release: update.Release | None = None
         self._busy = False
         self._cancel = threading.Event()
@@ -136,7 +140,8 @@ class UpdateDialog:
                          daemon=True).start()
 
     def _check_worker(self) -> None:
-        result = update.check(proxy_setting=self._proxy_setting)
+        result = update.check(proxy_setting=self._proxy_setting,
+                              proxy_password=self._proxy_password)
         self._post(lambda: self._checked(result))
 
     def _checked(self, release: update.Release | None) -> None:
@@ -178,6 +183,7 @@ class UpdateDialog:
         assert release is not None
         try:
             handoff = update.prepare(release, proxy_setting=self._proxy_setting,
+                                     proxy_password=self._proxy_password,
                                      progress=self._on_progress, cancel=self._cancel)
         except Exception as exc:  # surfaced on the Tk thread
             self._post(lambda exc=exc: self._install_failed(exc))

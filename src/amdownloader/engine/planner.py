@@ -164,6 +164,7 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
           user_agent: str | None = None,
           environ: Mapping[str, str] | None = None,
           stop_event: threading.Event | None = None,
+          proxy: str = "", proxy_password: str = "",
           register_connection=None, unregister_connection=None) -> DownloadPlan:
     """Probe *url* and return a :class:`DownloadPlan`.
 
@@ -175,7 +176,8 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
     :class:`RateLimited` for non-success responses.
     """
     stop_event = stop_event or threading.Event()
-    connection = HttpConnection(timeout=timeout, environ=environ)
+    connection = HttpConnection(timeout=timeout, environ=environ,
+                                proxy=proxy, proxy_password=proxy_password)
     registered = False
     try:
         if register_connection is not None:

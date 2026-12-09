@@ -67,8 +67,59 @@ class SettingsDefaultsTests(unittest.TestCase):
         self.assertEqual(settings.proxy, "direct")
 
     def test_proxy_keeps_an_explicit_url(self) -> None:
+        # New contract: the stored spec is canonical (no password); an inline password moves
+        # to proxy_password. Same information, safer representation.
         settings = Settings(default_folder="x", proxy="http://user:pass@host:7897").normalized()
-        self.assertEqual(settings.proxy, "http://user:pass@host:7897")
+        self.assertEqual(settings.proxy, "http://user@host:7897")
+        self.assertEqual(settings.proxy_password, "pass")
+
+    def test_proxy_password_separate_field_is_kept(self) -> None:
+        # A canonical spec (username but no inline password) keeps the separate field, so a
+        # save/load round trip cannot wipe the stored password.
+        settings = Settings(default_folder="x", proxy="socks5://u@host:1080",
+                            proxy_password="pw").normalized()
+        self.assertEqual(settings.proxy, "socks5://u@host:1080")
+        self.assertEqual(settings.proxy_password, "pw")
+
+    def test_inline_password_wins_over_the_separate_field(self) -> None:
+        settings = Settings(default_folder="x", proxy="socks5://u:inline@host:1080",
+                            proxy_password="other").normalized()
+        self.assertEqual(settings.proxy, "socks5://u@host:1080")
+        self.assertEqual(settings.proxy_password, "inline")
+
+    def test_auto_and_direct_never_carry_a_password(self) -> None:
+        for value in ("", "auto", "direct", "none"):
+            settings = Settings(default_folder="x", proxy=value,
+                                proxy_password="secret").normalized()
+            self.assertEqual(settings.proxy_password, "", value)
+
+    def test_malformed_proxy_is_kept_as_typed_without_raising(self) -> None:
+        settings = Settings(default_folder="x", proxy="ftp://bad host",
+                            proxy_password="keep").normalized()
+        self.assertEqual(settings.proxy, "ftp://bad host")
+        self.assertEqual(settings.proxy_password, "keep")
+
+    def test_proxy_password_is_protected_on_disk_and_plaintext_in_memory(self) -> None:
+        from amdownloader.app.settings import save_settings
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            save_settings(Settings(default_folder=directory, proxy="socks5://u@host:1080",
+                                   proxy_password="s3cr3t-pw"), config)
+            raw = config.read_text(encoding="utf-8")
+            settings = load_settings(config)
+        self.assertIn('"proxy_password": "dpapi:', raw)
+        self.assertNotIn("s3cr3t-pw", raw)
+        self.assertEqual(settings.proxy, "socks5://u@host:1080")
+        self.assertEqual(settings.proxy_password, "s3cr3t-pw")
+
+    def test_legacy_config_without_password_key_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"default_folder": directory,
+                                          "proxy": "http://127.0.0.1:7897"}), encoding="utf-8")
+            settings = load_settings(config)
+        self.assertEqual(settings.proxy, "http://127.0.0.1:7897")
+        self.assertEqual(settings.proxy_password, "")
 
     def test_proxy_survives_save_load_round_trip(self) -> None:
         from amdownloader.app.settings import save_settings

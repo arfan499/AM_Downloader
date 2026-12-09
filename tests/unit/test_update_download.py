@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 from amdownloader.app import update
 from amdownloader.engine.httpc import ProxyConfig
+from amdownloader.util import proxy as proxy_util
+from amdownloader.util import secrets
 
 URL = "https://github.com/arfan499/AM_Downloader/releases/download/v0.5.1/AMDownloader-setup.zip"
 
@@ -180,7 +182,7 @@ class RetryTests(BaseDownloadTest):
 
 class FallbackRouteTests(BaseDownloadTest):
     def test_direct_connect_failure_falls_back_to_the_system_proxy(self) -> None:
-        proxy = ProxyConfig("127.0.0.1", 7897)
+        proxy = proxy_util.ProxyEndpoint("http", "127.0.0.1", 7897)
 
         def dispatch(kwargs):
             if kwargs["proxy"] is None:
@@ -197,7 +199,7 @@ class FallbackRouteTests(BaseDownloadTest):
         self.assertEqual(transport.routes, [None, None, proxy])
 
     def test_explicit_proxy_falls_back_to_direct(self) -> None:
-        proxy = ProxyConfig("proxy.local", 3128)
+        proxy = proxy_util.ProxyEndpoint("http", "proxy.local", 3128)
 
         def dispatch(kwargs):
             if kwargs["proxy"] is not None:
@@ -222,24 +224,35 @@ class FallbackRouteTests(BaseDownloadTest):
                 use_direct_only=False)
         self.assertIsInstance(exc, update.UpdateConnectError)
         self.assertEqual(len(transport.calls), 4)
-        self.assertEqual(transport.routes, [None, None, ProxyConfig("127.0.0.1", 8888),
-                                             ProxyConfig("127.0.0.1", 8888)])
+        self.assertEqual(transport.routes, [None, None,
+                                            proxy_util.ProxyEndpoint("http", "127.0.0.1", 8888),
+                                            proxy_util.ProxyEndpoint("http", "127.0.0.1", 8888)])
 
 
 class ProxyResolutionTests(unittest.TestCase):
-    explicit = ProxyConfig("explicit", 1000)
-    env = ProxyConfig("envhost", 2000)
-    win = ProxyConfig("winhost", 3000)
+    explicit = proxy_util.ProxyEndpoint("http", "explicit", 1000)
+    env_expected = proxy_util.ProxyEndpoint("http", "envhost", 2000)
+    win = proxy_util.ProxyEndpoint("http", "winhost", 3000)
 
     def test_explicit_beats_everything(self) -> None:
-        with patch.object(update, "proxy_from_env", return_value=self.env), \
+        with patch.object(update, "proxy_from_env", return_value=ProxyConfig("envhost", 2000)), \
                 patch.object(update, "_read_wininet", return_value=(True, "winhost:3000")):
             self.assertEqual(update.resolve_proxy(URL, "http://explicit:1000"), self.explicit)
 
-    def test_env_beats_wininet(self) -> None:
-        with patch.object(update, "proxy_from_env", return_value=self.env), \
+    def test_env_beats_wininet_and_is_converted_from_the_engine_shape(self) -> None:
+        # proxy_from_env still returns httpc.ProxyConfig; resolve_proxy must convert it.
+        with patch.object(update, "proxy_from_env",
+                          return_value=ProxyConfig("envhost", 2000,
+                                                   auth_header="Basic dXNlcjpzcDpwYXNz")), \
                 patch.object(update, "_read_wininet", return_value=(True, "winhost:3000")):
-            self.assertEqual(update.resolve_proxy(URL, ""), self.env)
+            self.assertEqual(update.resolve_proxy(URL, ""),
+                             proxy_util.ProxyEndpoint("http", "envhost", 2000,
+                                                      username="user", password="sp:pass"))
+
+    def test_env_endpoint_passes_through(self) -> None:
+        with patch.object(update, "proxy_from_env", return_value=self.env_expected), \
+                patch.object(update, "_read_wininet", return_value=(False, None)):
+            self.assertEqual(update.resolve_proxy(URL, ""), self.env_expected)
 
     def test_wininet_used_when_enabled_and_no_env(self) -> None:
         with patch.object(update, "proxy_from_env", return_value=None), \
@@ -252,7 +265,7 @@ class ProxyResolutionTests(unittest.TestCase):
             self.assertIsNone(update.resolve_proxy(URL, ""))
 
     def test_direct_setting_never_proxies(self) -> None:
-        with patch.object(update, "proxy_from_env", return_value=self.env), \
+        with patch.object(update, "proxy_from_env", return_value=self.env_expected), \
                 patch.object(update, "_read_wininet", return_value=(True, "winhost:3000")):
             self.assertIsNone(update.resolve_proxy(URL, "direct"))
             self.assertEqual(update.routes_for(URL, "direct"), [None])
@@ -266,12 +279,19 @@ class ProxyResolutionTests(unittest.TestCase):
         with patch.object(update, "proxy_from_env", return_value=None), \
                 patch.object(update, "_read_wininet",
                              return_value=(True, "http=1.1.1.1:8080;https=2.2.2.2:8443")):
-            self.assertEqual(update.resolve_proxy(URL, ""), ProxyConfig("1.1.1.1", 8080))
+            self.assertEqual(update.resolve_proxy(URL, ""),
+                             proxy_util.ProxyEndpoint("http", "1.1.1.1", 8080))
 
 
 class ValidateProxyTests(unittest.TestCase):
     def test_accepts_auto_direct_none_and_a_url(self) -> None:
         for value in ("", "   ", "direct", "NONE", "http://host:7897", "host:8080"):
+            self.assertIsNone(update.validate_proxy_setting(value), value)
+
+    def test_accepts_every_supported_kind(self) -> None:
+        for value in ("socks5://127.0.0.1:1080", "socks4a://user@h:1080",
+                      "socks5h://user:pw@h:1080", "https://proxy:8443",
+                      "socks5://[::1]:1080"):
             self.assertIsNone(update.validate_proxy_setting(value), value)
 
     def test_rejects_whitespace_junk(self) -> None:
@@ -280,6 +300,17 @@ class ValidateProxyTests(unittest.TestCase):
     def test_rejects_non_numeric_port(self) -> None:
         self.assertIsNotNone(update.validate_proxy_setting("http://host:port"))
 
+    def test_rejects_unknown_scheme(self) -> None:
+        reason = update.validate_proxy_setting("ftp://host:21")
+        self.assertIsNotNone(reason)
+        self.assertIn("scheme", reason)
+
+    def test_error_text_never_contains_an_inline_password(self) -> None:
+        # The port is where a hand-built bad spec fails; the message must not echo the URL.
+        reason = update.validate_proxy_setting("socks5://u:s3cret@host:notaport")
+        self.assertIsNotNone(reason)
+        self.assertNotIn("s3cret", reason)
+
 
 class RedactionTests(unittest.TestCase):
     def test_redact_proxy_url_drops_password(self) -> None:
@@ -287,18 +318,297 @@ class RedactionTests(unittest.TestCase):
         self.assertNotIn("s3cret", redacted)
         self.assertIn("proxy.local", redacted)
 
-    def test_route_label_hides_proxy_password(self) -> None:
-        proxy = ProxyConfig("proxy.local", 3128, auth_header="Basic c3VwZXI6czNjcmV0")
+    def test_route_label_hides_proxy_credentials(self) -> None:
+        proxy = proxy_util.ProxyEndpoint("http", "proxy.local", 3128,
+                                         username="super", password="s3cret")
         label = update._route_label(proxy)
+        self.assertEqual(label, "http://proxy.local:3128")
         self.assertNotIn("s3cret", label)
+        self.assertNotIn("super", label)
         self.assertNotIn("Basic", label)
-        self.assertIn("proxy.local:3128", label)
+
+    def test_socks_route_label_has_no_credentials(self) -> None:
+        proxy = proxy_util.ProxyEndpoint("socks5", "127.0.0.1", 1080,
+                                         username="jane", password="hunter2")
+        self.assertEqual(update._route_label(proxy), "socks5://127.0.0.1:1080")
 
     def test_connect_error_message_has_no_password(self) -> None:
-        proxy = ProxyConfig("proxy.local", 9, auth_header="Basic c3VwZXI6czNjcmV0")
+        proxy = proxy_util.ProxyEndpoint("http", "proxy.invalid", 9,
+                                         username="super", password="s3cret")
         with self.assertRaises(update.UpdateDownloadError) as caught:
             update.transport_fetch("https://github.invalid/x", proxy=proxy, connect_timeout=0.01)
         self.assertNotIn("s3cret", str(caught.exception))
+        self.assertNotIn("super", str(caught.exception))
+
+
+class ProxyPasswordTests(unittest.TestCase):
+    """The separate stored password field flows into the resolved endpoints."""
+
+    def test_password_applied_when_spec_has_none(self) -> None:
+        endpoint = update.resolve_proxy(URL, "socks5://u@h:1080", proxy_password="pw")
+        self.assertEqual(endpoint, proxy_util.ProxyEndpoint("socks5", "h", 1080,
+                                                            username="u", password="pw"))
+
+    def test_inline_spec_password_wins_over_the_stored_field(self) -> None:
+        endpoint = update.resolve_proxy(URL, "socks5://u:inline@h:1080", proxy_password="other")
+        self.assertEqual(endpoint.password, "inline")
+
+    def test_password_without_username_is_not_applied(self) -> None:
+        # No username to authenticate with; attaching a bare password would be meaningless
+        # (and for socks would change the handshake).
+        endpoint = update.resolve_proxy(URL, "http://h:3128", proxy_password="pw")
+        self.assertIsNone(endpoint.username)
+        self.assertIsNone(endpoint.password)
+
+    def test_direct_and_auto_never_see_the_password(self) -> None:
+        with patch.object(update, "proxy_from_env", return_value=None), \
+                patch.object(update, "_read_wininet", return_value=(False, None)):
+            self.assertIsNone(update.resolve_proxy(URL, "direct", proxy_password="pw"))
+            self.assertIsNone(update.resolve_proxy(URL, "", proxy_password="pw"))
+
+    def test_socks_setting_gets_a_single_route_without_direct_fallback(self) -> None:
+        routes = update.routes_for(URL, "socks5://u@h:1080", proxy_password="pw")
+        self.assertEqual(routes, [proxy_util.ProxyEndpoint("socks5", "h", 1080,
+                                                           username="u", password="pw")])
+
+    def test_http_setting_still_falls_back_to_direct(self) -> None:
+        routes = update.routes_for(URL, "http://h:3128")
+        self.assertEqual(routes, [proxy_util.ProxyEndpoint("http", "h", 3128), None])
+
+    def test_download_unprotects_a_dpapi_password(self) -> None:
+        captured: dict = {}
+        real_routes_for = update.routes_for
+
+        def spy_routes(url, setting, environ, proxy_password):
+            captured["proxy_password"] = proxy_password
+            return real_routes_for(url, setting, environ, proxy_password)
+
+        transport = FakeTransport([FakeResponse(200, body=b"ok", total=2)])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(update, "routes_for", spy_routes):
+            update.download(URL, Path(directory) / "out.bin", transport=transport,
+                            proxy_setting="socks5://u@h:1080",
+                            proxy_password=secrets.protect("stored-pw"),
+                            sleep=lambda _s: None)
+        self.assertEqual(captured["proxy_password"], "stored-pw")
+
+    def test_proxy_error_counts_as_a_connect_failure(self) -> None:
+        self.assertTrue(update._is_connect_failure(
+            proxy_util.ProxyError("socks handshake failed", kind="socks5")))
+
+    def test_socks_only_failure_says_no_direct_was_attempted(self) -> None:
+        transport = FakeTransport([update.UpdateConnectError("proxy refused")] * 4)
+        with tempfile.TemporaryDirectory() as directory:
+            exc, _, _ = BaseDownloadTest.run_download(
+                self, transport=transport, expect="err",
+                proxy_setting="socks5://u@h:1080", use_direct_only=False)
+        self.assertIsInstance(exc, update.UpdateConnectError)
+        self.assertIn("no direct route was attempted", str(exc))
+        self.assertNotIn("u@", str(exc))
+
+
+class SocksEndToEndDownloadTests(BaseDownloadTest):
+    """A real socks5 handshake over a loopback proxy, against a real loopback origin.
+
+    Nothing here touches a proxy.py internal: the mini server speaks the wire protocol, so
+    the test proves update.py's transport (dial, handshake, origin-form request, body
+    streaming, resume) works end to end through a SOCKS5 proxy — with and without password
+    authentication.
+    """
+
+    PAYLOAD = b"S" * 5000
+
+    def start_origin(self):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(SocksEndToEndDownloadTests.PAYLOAD)))
+                self.end_headers()
+                self.wfile.write(SocksEndToEndDownloadTests.PAYLOAD)
+
+            def log_message(self, *args):  # silence; nothing may print
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server
+
+    def start_socks5(self, username=None, password=None):
+        import socket as _socket
+
+        listen = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        listen.bind(("127.0.0.1", 0))
+        listen.listen(8)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    client, _addr = listen.accept()
+                except OSError:
+                    return
+                threading.Thread(target=self._handle, args=(client, username, password),
+                                 daemon=True).start()
+
+        def handle(client, username, password):
+            import socket as _socket_inner
+            try:
+                head = client.recv(256)
+                if not head or head[0] != 5:
+                    client.close()
+                    return
+                methods = head[2:2 + head[1]]
+                if username and password:
+                    if 2 not in methods:
+                        client.close()
+                        return
+                    client.sendall(b"\x05\x02")
+                    auth = client.recv(4096)
+                    if len(auth) < 4 or auth[0] != 1:
+                        client.close()
+                        return
+                    ulen = auth[1]
+                    user = auth[2:2 + ulen].decode("utf-8", "replace")
+                    plen = auth[2 + ulen]
+                    pwd = auth[3 + ulen:3 + ulen + plen].decode("utf-8", "replace")
+                    if user != username or pwd != password:
+                        client.sendall(b"\x01\x01")
+                        client.close()
+                        return
+                    client.sendall(b"\x01\x00")
+                else:
+                    if 0 not in methods:
+                        client.close()
+                        return
+                    client.sendall(b"\x05\x00")
+                req = client.recv(4096)
+                if len(req) < 7 or req[1] != 1:  # only CONNECT
+                    client.close()
+                    return
+                atyp = req[3]
+                if atyp == 1:
+                    host = _socket.inet_ntoa(req[4:8])
+                    rest = req[8:]
+                elif atyp == 3:
+                    host = req[5:5 + req[4]].decode("ascii")
+                    rest = req[5 + req[4]:]
+                else:
+                    client.close()
+                    return
+                port = int.from_bytes(rest[:2], "big")
+                upstream = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+                try:
+                    upstream.connect((host, port))
+                except OSError:
+                    client.sendall(b"\x05\x01\x00\x01" + b"\x00" * 6)
+                    client.close()
+                    return
+                client.sendall(b"\x05\x00\x00\x01" + b"\x00" * 4 + b"\x00" * 2)
+                self._relay(client, upstream)
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    client.close()
+
+        self._handle = handle  # bound helper kept simple for the thread above
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def stopper():
+            stop.set()
+            with contextlib.suppress(OSError):
+                listen.close()
+        return listen.getsockname()[1], stopper
+
+    @staticmethod
+    def _relay(client, upstream):
+        import selectors
+        sel = selectors.DefaultSelector()
+        sel.register(client, selectors.EVENT_READ, upstream)
+        sel.register(upstream, selectors.EVENT_READ, client)
+        try:
+            while sel.get_map():
+                for key, _mask in sel.select(timeout=10):
+                    try:
+                        data = key.fileobj.recv(65536)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        with contextlib.suppress(KeyError):
+                            sel.unregister(key.fileobj)
+                            sel.unregister(key.data)
+                        with contextlib.suppress(OSError):
+                            key.data.close()
+                        continue
+                    try:
+                        key.data.sendall(data)
+                    except OSError:
+                        return
+        finally:
+            sel.close()
+
+    def test_download_through_anonymous_socks5(self) -> None:
+        origin = self.start_origin()
+        port, stop_proxy = self.start_socks5()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "out.bin"
+                with patch.object(update, "proxy_from_env", return_value=None), \
+                        patch.object(update, "_read_wininet", return_value=(False, None)):
+                    update.download(f"http://127.0.0.1:{origin.server_address[1]}/file",
+                                    destination,
+                                    proxy_setting=f"socks5://127.0.0.1:{port}",
+                                    sleep=lambda _s: None)
+                self.assertEqual(destination.read_bytes(), self.PAYLOAD)
+        finally:
+            stop_proxy()
+            origin.shutdown()
+            origin.server_close()
+
+    def test_download_through_password_authenticated_socks5(self) -> None:
+        origin = self.start_origin()
+        port, stop_proxy = self.start_socks5(username="amd", password="sup3r-s3cret")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "out.bin"
+                with patch.object(update, "proxy_from_env", return_value=None), \
+                        patch.object(update, "_read_wininet", return_value=(False, None)):
+                    update.download(f"http://127.0.0.1:{origin.server_address[1]}/file",
+                                    destination,
+                                    proxy_setting="socks5://amd@127.0.0.1:" + str(port),
+                                    proxy_password="sup3r-s3cret",
+                                    sleep=lambda _s: None)
+                self.assertEqual(destination.read_bytes(), self.PAYLOAD)
+        finally:
+            stop_proxy()
+            origin.shutdown()
+            origin.server_close()
+
+    def test_wrong_password_fails_without_leaking_it(self) -> None:
+        origin = self.start_origin()
+        port, stop_proxy = self.start_socks5(username="amd", password="right-pw")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "out.bin"
+                with patch.object(update, "proxy_from_env", return_value=None), \
+                        patch.object(update, "_read_wininet", return_value=(False, None)):
+                    with self.assertRaises(update.UpdateDownloadError) as caught:
+                        update.download(f"http://127.0.0.1:{origin.server_address[1]}/file",
+                                        destination,
+                                        proxy_setting="socks5://amd@127.0.0.1:" + str(port),
+                                        proxy_password="wrong-pw",
+                                        connect_attempts=1, max_attempts=1,
+                                        sleep=lambda _s: None)
+            self.assertNotIn("wrong-pw", str(caught.exception))
+            self.assertNotIn("right-pw", str(caught.exception))
+        finally:
+            stop_proxy()
+            origin.shutdown()
+            origin.server_close()
 
 
 class SizeMismatchTests(BaseDownloadTest):

@@ -21,10 +21,11 @@ import ssl
 import threading
 import urllib.parse
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import TracebackType
 
 from amdownloader.engine.errors import PermanentError, TransientError
+from amdownloader.util.proxy import DIRECT, ProxyEndpoint, parse_spec, tunneled_connection
 from amdownloader.util.urlutil import UrlParts, resolve_redirect, split_url
 
 USER_AGENT = "AMDownloader/0.1"
@@ -203,6 +204,55 @@ def proxy_from_env(url: str, environ: Mapping[str, str] | None = None) -> ProxyC
     return _parse_proxy(raw) if raw else None
 
 
+def _endpoint_from_env(url: str, parts: UrlParts,
+                       environ: Mapping[str, str] | None) -> ProxyEndpoint | None:
+    """Resolve the proxy an environment variable selects for *url*, as a :class:`ProxyEndpoint`.
+
+    Mirrors :func:`proxy_from_env`'s ``no_proxy`` / scheme / ``all_proxy`` precedence but returns
+    the unified endpoint type the engine routes on.  A syntactically broken env value yields
+    ``None`` (a direct connection) rather than raising, so a stray ``socks5://`` in the
+    environment can never take down a download.
+    """
+    env = os.environ if environ is None else environ
+    if _bypass_proxy(parts, _get_env(env, "no_proxy")):
+        return None
+    raw = _get_env(env, f"{parts.scheme}_proxy") or _get_env(env, "all_proxy")
+    if not raw:
+        return None
+    try:
+        resolved = parse_spec(raw)
+    except ValueError:
+        return None
+    if resolved is None or resolved is DIRECT:
+        return None
+    return resolved
+
+
+def _forward_http_proxy(endpoint: ProxyEndpoint | None, parts: UrlParts) -> bool:
+    """True when a plain-HTTP request is forwarded to an HTTP proxy (needs absolute-URI target)."""
+    return endpoint is not None and endpoint.kind == "http" and parts.scheme == "http"
+
+
+def _redact_password(text: str, password: str, raw_spec: str) -> str:
+    """Return *text* with any known proxy password replaced by ``***``.
+
+    Used only to build a safe diagnostic string.  ``parse_spec``'s own error messages never
+    include the userinfo, but the separately supplied password and any password embedded in the
+    raw spec are scrubbed defensively so this string can never leak a secret into a log or UI.
+    """
+    result = text
+    if password:
+        result = result.replace(password, "***")
+    try:
+        split = urllib.parse.urlsplit(raw_spec if "://" in raw_spec else "http://" + raw_spec)
+        embedded = urllib.parse.unquote(split.password) if split.password else ""
+    except ValueError:
+        embedded = ""
+    if embedded:
+        result = result.replace(embedded, "***")
+    return result
+
+
 # --------------------------------------------------------------------------- response
 
 
@@ -261,15 +311,55 @@ class HttpConnection:
     def __init__(self, timeout: float = DEFAULT_TIMEOUT,
                  ssl_context: ssl.SSLContext | None = None,
                  environ: Mapping[str, str] | None = None,
-                 user_agent: str = USER_AGENT) -> None:
+                 user_agent: str = USER_AGENT,
+                 proxy: str = "",
+                 proxy_password: str = "") -> None:
         self.timeout = timeout
         self._ssl_context = ssl_context or ssl.create_default_context()
         self._environ = environ
         self._user_agent = user_agent
         self._conn: http.client.HTTPConnection | None = None
         self._origin: tuple[str, str, int] | None = None
-        self._proxy: ProxyConfig | None = None
+        # The resolved endpoint backing the live socket, or None for a direct connection.  This
+        # (not the raw string) drives the keep-alive reuse test so two different proxies, or a
+        # proxy versus direct, never share a socket.
+        self._endpoint: ProxyEndpoint | None = None
         self._abort_event = threading.Event()
+        # A bad proxy field must not crash a download, and a windowed PyInstaller build has
+        # ``sys.stdout is None`` so we must never print.  Instead the reason is stashed here for
+        # the caller to surface in the UI, with any password scrubbed out.
+        self.proxy_error: str | None = None
+        self._proxy_password = proxy_password or ""
+        self._explicit = self._resolve_explicit(proxy)
+
+    # -- proxy resolution --------------------------------------------------
+
+    def _resolve_explicit(self, proxy: str):  # -> ProxyEndpoint | DIRECT | None
+        """Turn the constructor's ``proxy`` string into an endpoint, ``DIRECT`` or ``None``.
+
+        ``""`` -> ``None`` (resolve automatically from the environment); ``"direct"`` -> the
+        sentinel (never proxy); anything else -> :func:`parse_spec`.  A parse error falls back to
+        automatic and records the reason in ``self.proxy_error`` without leaking the password.
+
+        Password precedence (final decision): when a proxy is given, the ``proxy_password``
+        constructor argument WINS over any password carried in the ``proxy`` spec itself.  The UI
+        stores the secret in its own field, so the stored spec never contains a password; an inline
+        ``user:pass@host`` password only appears in a hand-edited config.  A non-empty
+        ``proxy_password`` therefore always replaces it; the spec's own password is used only when
+        ``proxy_password`` is empty.
+        """
+        try:
+            resolved = parse_spec(proxy)
+        except ValueError as exc:
+            self.proxy_error = _redact_password(f"invalid proxy setting: {exc}",
+                                                self._proxy_password, proxy)
+            return None
+        if isinstance(resolved, ProxyEndpoint):
+            # parse_spec may return a password embedded in the spec; the separately supplied
+            # password wins, otherwise the spec's own is kept.
+            return replace(resolved,
+                           password=self._proxy_password or (resolved.password or None))
+        return resolved
 
     # -- public ------------------------------------------------------------
 
@@ -295,7 +385,14 @@ class HttpConnection:
                 merged_base, None if drop_sensitive else auth, self._user_agent)
             if drop_sensitive:
                 hop_headers = strip_sensitive_headers(hop_headers)
-            conn, target = self._connection_for(parts, current)
+            endpoint = self._resolve_endpoint(current, parts)
+            if _forward_http_proxy(endpoint, parts) and endpoint is not None:
+                # A plain-HTTP request forwarded to an HTTP proxy carries the proxy credentials as
+                # an ordinary request header (CONNECT tunnels carry them via set_tunnel instead).
+                proxy_auth = endpoint.auth_header
+                if proxy_auth is not None:
+                    hop_headers["Proxy-Authorization"] = proxy_auth
+            conn, target = self._connection_for(parts, current, endpoint)
             try:
                 conn.request(method, target, headers=hop_headers)
                 # abort() may have run while connect/request was still establishing the
@@ -351,6 +448,7 @@ class HttpConnection:
         """Close the underlying socket (idempotent)."""
         conn, self._conn = self._conn, None
         self._origin = None
+        self._endpoint = None
         if conn is not None:
             try:
                 conn.close()
@@ -366,37 +464,74 @@ class HttpConnection:
 
     # -- internals ---------------------------------------------------------
 
-    def _connection_for(self, parts: UrlParts,
-                        url: str) -> tuple[http.client.HTTPConnection, str]:
-        proxy = proxy_from_env(url, self._environ)
-        if self._conn is not None and self._origin == parts.origin and self._proxy == proxy:
-            return self._conn, self._request_target(parts, proxy)
-        self.close()
-        self._proxy = proxy
-        self._conn = self._open(parts, proxy)
-        self._origin = parts.origin
-        return self._conn, self._request_target(parts, proxy)
+    def _resolve_endpoint(self, url: str, parts: UrlParts) -> ProxyEndpoint | None:
+        """Pick the proxy endpoint for *parts*, honouring the explicit ``proxy`` setting.
 
-    def _open(self, parts: UrlParts, proxy: ProxyConfig | None) -> http.client.HTTPConnection:
-        if proxy is not None:
+        * an explicit ``"direct"`` (the sentinel) -> ``None`` (never proxy, even with env vars);
+        * an explicit endpoint -> that endpoint (the same proxy for every destination);
+        * otherwise (``""`` or a field that failed to parse) -> resolve from the environment.
+        """
+        explicit = self._explicit
+        if explicit is DIRECT:
+            return None
+        if isinstance(explicit, ProxyEndpoint):
+            return explicit
+        return _endpoint_from_env(url, parts, self._environ)
+
+    def _connection_for(self, parts: UrlParts, url: str,
+                        endpoint: ProxyEndpoint | None) -> tuple[http.client.HTTPConnection, str]:
+        if (self._conn is not None and self._origin == parts.origin
+                and self._endpoint == endpoint):
+            return self._conn, self._request_target(parts, endpoint)
+        self.close()
+        self._endpoint = endpoint
+        self._conn = self._open(parts, endpoint)
+        self._origin = parts.origin
+        return self._conn, self._request_target(parts, endpoint)
+
+    def _open(self, parts: UrlParts,
+              endpoint: ProxyEndpoint | None) -> http.client.HTTPConnection:
+        """Build the underlying connection for *parts*, routed through *endpoint* if any.
+
+        Routing table (``endpoint is None`` means a direct connection to the origin):
+
+        * kind ``http``  + http origin -> forward proxy: plain socket to the proxy, absolute-URI
+          request target, ``Proxy-Authorization`` added as a request header (see ``request``).
+        * kind ``http``  + https origin -> CONNECT tunnel: ``_ClosingHTTPSConnection`` to the
+          proxy with ``set_tunnel``; origin-form target, proxy auth carried in the tunnel headers.
+        * kind ``https`` / socks*       -> ``proxy.tunneled_connection``: TLS-to-proxy then CONNECT
+          (https), or the SOCKS handshake; origin-form target in both cases.  A TLS proxy needs the
+          CONNECT itself encrypted to the proxy, which the ``set_tunnel`` mechanics (which send a
+          plaintext CONNECT) cannot provide, so these kinds go through the tunnel helper.
+        * ``None``                      -> direct connection to the origin.
+        """
+        if endpoint is None:
+            if parts.scheme == "https":
+                return _ClosingHTTPSConnection(
+                    parts.host, parts.port, timeout=self.timeout, context=self._ssl_context,
+                    abort_event=self._abort_event)
+            return _ClosingHTTPConnection(parts.host, parts.port, timeout=self.timeout,
+                                          abort_event=self._abort_event)
+        if endpoint.kind == "http":
             if parts.scheme == "https":
                 conn = _ClosingHTTPSConnection(
-                    proxy.host, proxy.port, timeout=self.timeout, context=self._ssl_context,
+                    endpoint.host, endpoint.port, timeout=self.timeout, context=self._ssl_context,
                     abort_event=self._abort_event)
-                conn.set_tunnel(parts.host, parts.port, headers=proxy.authorization())
+                auth = endpoint.auth_header
+                headers = {"Proxy-Authorization": auth} if auth is not None else None
+                conn.set_tunnel(parts.host, parts.port, headers=headers)
                 return conn
-            return _ClosingHTTPConnection(proxy.host, proxy.port, timeout=self.timeout,
+            return _ClosingHTTPConnection(endpoint.host, endpoint.port, timeout=self.timeout,
                                           abort_event=self._abort_event)
-        if parts.scheme == "https":
-            return _ClosingHTTPSConnection(
-                parts.host, parts.port, timeout=self.timeout, context=self._ssl_context,
-                abort_event=self._abort_event)
-        return _ClosingHTTPConnection(parts.host, parts.port, timeout=self.timeout,
-                                      abort_event=self._abort_event)
+        # https / socks4 / socks4a / socks5 all tunnel through util.proxy.
+        return tunneled_connection(parts, endpoint, timeout=self.timeout,
+                                   ssl_context=self._ssl_context)
 
     @staticmethod
-    def _request_target(parts: UrlParts, proxy: ProxyConfig | None) -> str:
-        if proxy is not None and parts.scheme == "http":
+    def _request_target(parts: UrlParts, endpoint: ProxyEndpoint | None) -> str:
+        # Only a plain-HTTP request forwarded to an HTTP proxy uses the absolute URI; every other
+        # route (direct, a CONNECT tunnel, or any SOCKS tunnel) speaks origin-form to the target.
+        if _forward_http_proxy(endpoint, parts):
             return parts.absolute()
         return parts.request_target
 

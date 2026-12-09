@@ -2,6 +2,36 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.0 — 2026-12-09
+
+### Added
+- **Real proxy configuration in Settings.** Choose Automatic (system/environment), No proxy, or
+  Manual with a proxy type, host, port, and an optional username and password.
+- **HTTP, HTTPS, SOCKS4, SOCKS4a and SOCKS5 proxy types.** HTTPS means TLS to the proxy itself.
+  SOCKS4a and SOCKS5 resolve the destination hostname at the proxy (remote DNS), so a hostname
+  that only resolves through the proxy works.
+- **Proxy authentication where the proxy asks for it.** HTTP Basic for HTTP and HTTPS proxies,
+  RFC 1929 username/password for SOCKS5. SOCKS4 has no password, only a user id, so only the
+  username is sent there.
+- **One setting for everything.** The proxy applies to downloads and to the built-in updater —
+  segmented transfers, probes, the single-stream path and update checks all honour it. There is
+  no separate update-proxy setting to keep in sync.
+- **The proxy password is encrypted at rest with Windows DPAPI, per user.** `config.json` does
+  not contain it in readable form, and it never appears in messages, the status bar or the
+  update log; the type, host, port and username are.
+- **Test connection button** in Settings connects to the proxy and reports reachable or the
+  reason it is not, without revealing the password.
+- Default ports: 8080 for HTTP and HTTPS proxies, 1080 for SOCKS.
+
+### Notes
+- Automatic means what it did before: `HTTP_PROXY`/`HTTPS_PROXY`/`all_proxy` environment
+  variables, then the Windows system proxy, then direct. An explicitly configured SOCKS proxy is
+  used as the only route — the app does not silently fall back to a direct connection behind it,
+  because that would defeat the point of configuring it. An explicit HTTP proxy keeps its direct
+  fallback.
+- The settings file gains an encrypted password field. An older build opened with the same
+  config ignores that field; there is nothing to migrate by hand.
+
 ## 0.5.2 — 2026-12-09
 
 ### Added

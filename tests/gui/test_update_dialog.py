@@ -262,5 +262,61 @@ class UpdateDialogTests(unittest.TestCase):
         self.assertIn("disabled", dialog._install_button.state())
 
 
+    def test_proxy_pair_reaches_check_and_prepare_and_never_a_label(self):
+        """Both update paths dial through the configured proxy, password included, and the
+        secret must never surface anywhere on the dialog itself."""
+        secret = "hunter2-s3cret"
+        seen_check: dict = {}
+        seen_prepare: dict = {}
+
+        def fake_check(**kwargs):
+            seen_check.update(kwargs)
+            return newer_release()
+
+        def fake_prepare(release, **kwargs):
+            seen_prepare.update(kwargs)
+            raise update_mod.UpdateConnectError("no route to the release CDN")
+
+        patcher = patch.object(update_mod, "check", fake_check)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        dialog = UpdateDialog(self.root, on_install=lambda: None,
+                              proxy_setting="http://127.0.0.1:7897",
+                              proxy_password=secret)
+        self._dialogs.append(dialog)
+        self.assertTrue(self._wait_for(lambda: dialog._release is not None and not dialog._busy),
+                        "the startup check never completed on the Tk thread")
+        self.assertEqual(seen_check["proxy_setting"], "http://127.0.0.1:7897",
+                         "the update check dropped the proxy setting")
+        self.assertEqual(seen_check["proxy_password"], secret,
+                         "the update check dropped the proxy password")
+
+        with patch.object(update_mod, "prepare", fake_prepare), \
+                patch.object(dialog_mod.messagebox, "askyesno", return_value=True):
+            dialog.install()
+            self.assertTrue(self._wait_for(lambda: dialog._failure is not None),
+                            "the install failure never surfaced on the Tk thread")
+        self.assertEqual(seen_prepare["proxy_setting"], "http://127.0.0.1:7897",
+                         "update.prepare dropped the proxy setting")
+        self.assertEqual(seen_prepare["proxy_password"], secret,
+                         "update.prepare dropped the proxy password")
+
+        # Sweep every string the dialog can show: status line, title, and all widget texts.
+        shown = [dialog._status.get(), dialog.window.title()]
+        stack = [dialog.window]
+        while stack:
+            widget = stack.pop()
+            try:
+                shown.append(str(widget.cget("text")))
+                var = widget.cget("textvariable")
+                if var:
+                    shown.append(str(widget.tk.getvar(var)))
+            except (tk.TclError, ValueError):
+                pass
+            stack.extend(widget.winfo_children())
+        joined = " | ".join(shown)
+        self.assertNotIn(secret, joined, "the proxy password leaked into a visible string")
+
+
 if __name__ == "__main__":
     unittest.main()

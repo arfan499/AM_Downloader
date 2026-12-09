@@ -2,14 +2,24 @@
 
 The dialog never writes to disk itself; it returns a new :class:`Settings` in ``result``
 and the window saves it, so persistence stays in one place.
+
+The proxy section builds the two persisted fields (:attr:`Settings.proxy`, which never holds a
+password, and :attr:`Settings.proxy_password`) from three modes: automatic, direct and manual.
+The manual fields are validated through :mod:`amdownloader.util.proxy`, the single owner of
+proxy syntax, and the "Test connection" button dials the proxy on a worker thread whose result
+is handed back to Tk through a queue the dialog polls - never through ``widget.after``.
 """
 
 from __future__ import annotations
 
+import queue
+import socket
+import threading
+import time
 import tkinter as tk
+import urllib.parse
 from tkinter import filedialog, ttk
 
-from amdownloader.app import update as app_update
 from amdownloader.app.settings import (
     MAX_CONCURRENT,
     MAX_CONNS,
@@ -20,6 +30,7 @@ from amdownloader.app.settings import (
 )
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import resolve_mode, style_window
+from amdownloader.util import proxy as proxy_util
 
 #: Combobox label -> settings value.  "Auto" means "follow the Windows app theme".
 THEME_LABELS = {
@@ -28,6 +39,114 @@ THEME_LABELS = {
     "auto": "Auto (follow Windows)",
 }
 THEME_VALUES = {label: value for value, label in THEME_LABELS.items()}
+
+#: The three proxy modes the dialog offers; they map onto the two persisted fields.
+PROXY_AUTO = "auto"
+PROXY_DIRECT = "direct"
+PROXY_MANUAL = "manual"
+PROXY_MODES = (PROXY_AUTO, PROXY_DIRECT, PROXY_MANUAL)
+PROXY_MODE_LABELS = {
+    PROXY_AUTO: "settings_proxy_auto",
+    PROXY_DIRECT: "settings_proxy_direct",
+    PROXY_MANUAL: "settings_proxy_manual",
+}
+
+#: Combobox label -> proxy kind, in the order the user sees them.  Same idiom as THEME_LABELS.
+PROXY_TYPE_LABELS = {
+    "http": "HTTP",
+    "https": "HTTPS",
+    "socks4": "SOCKS4",
+    "socks4a": "SOCKS4a",
+    "socks5": "SOCKS5",
+}
+PROXY_TYPE_VALUES = {label: value for value, label in PROXY_TYPE_LABELS.items()}
+
+#: Seconds a "Test connection" probe waits for the proxy to answer.
+PROXY_TEST_TIMEOUT = 6.0
+#: Extra seconds the dialog tolerates a probe thread that never returns before it re-enables
+#: the button. A hung "Testing..." line must not outlive the socket timeout by much.
+PROXY_TEST_GRACE = 2.0
+#: How long the failure reason shown under the Test button may get.
+_MAX_REASON_CHARS = 160
+
+
+# ------------------------------------------------------------------ proxy reachability probe
+
+def _recv_fixed(sock: socket.socket, count: int, kind: str) -> bytes:
+    """Read *count* bytes of handshake, translating every socket fault into a ProxyError."""
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        try:
+            part = sock.recv(remaining)
+        except (socket.timeout, TimeoutError) as exc:
+            raise proxy_util.ProxyError("the proxy stopped answering the greeting",
+                                        kind=kind, phase="handshake") from exc
+        except OSError as exc:
+            raise proxy_util.ProxyError(f"the proxy reset the connection: {exc}",
+                                        kind=kind, phase="handshake") from exc
+        if not part:
+            raise proxy_util.ProxyError("the proxy closed the connection without answering",
+                                        kind=kind, phase="handshake")
+        chunks.append(part)
+        remaining -= len(part)
+    return b"".join(chunks)
+
+
+def _socks5_greeting_probe(sock: socket.socket, endpoint: proxy_util.ProxyEndpoint) -> bool:
+    """Send the SOCKS5 method selection and read the reply.
+
+    Returns True when the proxy answered cleanly, False when it answered but insisted on
+    username/password authentication we were not asked to complete here.  Only the method list
+    goes on the wire - never a credential - so this can be run from the settings dialog without
+    exposing the password beyond the handshake that already happens in
+    :func:`amdownloader.util.proxy.open_tunnel`.
+    """
+    methods = bytearray([0x00])
+    if endpoint.username:
+        methods.append(0x02)
+    try:
+        sock.sendall(bytes([0x05, len(methods)]) + bytes(methods))
+        reply = _recv_fixed(sock, 2, endpoint.kind)
+    except (socket.timeout, TimeoutError) as exc:
+        raise proxy_util.ProxyError("the proxy stopped answering the greeting",
+                                    kind=endpoint.kind, phase="handshake") from exc
+    except OSError as exc:
+        raise proxy_util.ProxyError(f"the proxy reset the connection: {exc}",
+                                    kind=endpoint.kind, phase="handshake") from exc
+    version, chosen = reply[0], reply[1]
+    if version != 0x05:
+        raise proxy_util.ProxyError("that server did not answer as a SOCKS5 proxy",
+                                    kind=endpoint.kind, phase="handshake")
+    if chosen == 0xFF:
+        raise proxy_util.ProxyError("the proxy refused the authentication methods offered",
+                                    kind=endpoint.kind, phase="auth")
+    return chosen == 0x00
+
+
+def probe_proxy(endpoint: proxy_util.ProxyEndpoint,
+                timeout: float = PROXY_TEST_TIMEOUT) -> bool:
+    """Dial *endpoint* and report whether it answered as the kind of proxy it claims to be.
+
+    A successful TCP (or TLS, for an ``https`` proxy) connect is what "reachable" means for the
+    HTTP kinds: issuing a ``CONNECT`` to some arbitrary host would prove nothing about the proxy
+    and would usually just time out.  SOCKS5 additionally gets its greeting, because a server
+    answering on port 1080 that does not speak SOCKS is worth calling out.  SOCKS4 has no
+    greeting without a destination, so a connect is the whole test.
+
+    Returns ``True`` for a clean answer, ``False`` when the proxy answered but wants
+    credentials.  Raises :exc:`amdownloader.util.proxy.ProxyError` on any failure.
+    """
+    sock = proxy_util.connect_socket(endpoint, timeout)
+    try:
+        if endpoint.kind == "socks5":
+            return _socks5_greeting_probe(sock, endpoint)
+        return True
+    finally:
+        try:
+            sock.close()
+        except OSError:  # pragma: no cover - closing never matters here
+            pass
 
 
 class SettingsDialog:
@@ -52,11 +171,28 @@ class SettingsDialog:
         self._tray_var = tk.BooleanVar(value=settings.close_to_tray)
         self._api_var = tk.BooleanVar(value=settings.browser_api)
         self._token_var = tk.StringVar(value=settings.api_token)
-        self._proxy_var = tk.StringVar(value=settings.proxy)
         self._auto_update_var = tk.StringVar(value=settings.auto_update)
         self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
                                                             TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
+        # proxy state: mode + the manual fields + one-line notes.
+        self._proxy_mode_var = tk.StringVar(value=PROXY_AUTO)
+        self._proxy_type_var = tk.StringVar(value=PROXY_TYPE_LABELS["http"])
+        self._proxy_host_var = tk.StringVar()
+        self._proxy_port_var = tk.StringVar(value=str(proxy_util.DEFAULT_PORTS["http"]))
+        self._proxy_user_var = tk.StringVar()
+        self._proxy_password_var = tk.StringVar()
+        self._proxy_note_var = tk.StringVar()
+        self._proxy_result_var = tk.StringVar()
+        # Worker -> Tk hand-off for the proxy test (see _proxy_poll).
+        self._proxy_q: queue.SimpleQueue = queue.SimpleQueue()
+        self._proxy_poll_id: str | None = None
+        self._proxy_busy = False
+        self._proxy_deadline = 0.0
+        self._dismissed = False
+        # The port only follows the type until the user types one of their own.
+        self._proxy_port_typed = False
+        self._proxy_port_programmatic = False
 
         ttk.Label(self.window, text=TEXT["settings_folder"]).grid(
             row=0, column=0, sticky="w", padx=10, pady=(10, 4))
@@ -106,10 +242,8 @@ class SettingsDialog:
         theme_labels = list(THEME_LABELS.values())
         ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
                      state="readonly", width=22).grid(row=8, column=1, sticky="w", pady=4)
-        ttk.Label(self.window, text=TEXT["settings_proxy"]).grid(
-            row=9, column=0, sticky="w", padx=10, pady=4)
-        ttk.Entry(self.window, textvariable=self._proxy_var, width=30).grid(
-            row=9, column=1, columnspan=2, sticky="ew", padx=(0, 10), pady=4)
+
+        self._build_proxy_section()
 
         ttk.Label(self.window, text=TEXT["settings_auto_update"]).grid(
             row=10, column=0, sticky="nw", padx=10, pady=4)
@@ -138,9 +272,250 @@ class SettingsDialog:
         ttk.Button(buttons, text=TEXT["settings_cancel"], command=self._on_cancel).grid(
             row=0, column=1)
 
+        self._load_proxy(settings)
+        self._proxy_port_var.trace_add("write", self._proxy_port_written)
+
         self.window.bind("<Return>", lambda _event: self._on_ok())
         self.window.bind("<Escape>", lambda _event: self._on_cancel())
         self.window.grab_set()
+
+    # -- proxy section -----------------------------------------------------
+
+    def _build_proxy_section(self) -> None:
+        """The Proxy group: mode radios plus the manual detail rows."""
+        box = ttk.LabelFrame(self.window, text=TEXT["settings_proxy"])
+        box.grid(row=9, column=0, columnspan=3, sticky="ew", padx=10, pady=4)
+        box.columnconfigure(1, weight=1)
+        self._proxy_box = box
+
+        modes = ttk.Frame(box)
+        modes.grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(6, 2))
+        self._proxy_mode_buttons: dict[str, ttk.Radiobutton] = {}
+        for index, mode in enumerate(PROXY_MODES):
+            self._proxy_mode_buttons[mode] = ttk.Radiobutton(
+                modes, text=TEXT[PROXY_MODE_LABELS[mode]],
+                variable=self._proxy_mode_var, value=mode,
+                command=self._proxy_mode_changed)
+            self._proxy_mode_buttons[mode].grid(row=0, column=index, sticky="w",
+                                                padx=(0, 16))
+
+        self._proxy_note = ttk.Label(box, textvariable=self._proxy_note_var, wraplength=560)
+        self._proxy_note.grid(row=1, column=0, columnspan=3, sticky="w", padx=8)
+
+        detail = ttk.Frame(box)
+        detail.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 2))
+        detail.columnconfigure(1, weight=1)
+        self._proxy_detail = detail
+
+        ttk.Label(detail, text=TEXT["settings_proxy_type"]).grid(
+            row=0, column=0, sticky="w", pady=2)
+        self._proxy_type_box = ttk.Combobox(
+            detail, textvariable=self._proxy_type_var,
+            values=list(PROXY_TYPE_LABELS.values()), state="readonly", width=10)
+        self._proxy_type_box.grid(row=0, column=1, columnspan=2, sticky="w", pady=2)
+        self._proxy_type_box.bind("<<ComboboxSelected>>", lambda _event: self._proxy_type_changed())
+
+        ttk.Label(detail, text=TEXT["settings_proxy_host"]).grid(
+            row=1, column=0, sticky="w", pady=2)
+        self._proxy_host_entry = ttk.Entry(detail, textvariable=self._proxy_host_var, width=32)
+        self._proxy_host_entry.grid(row=1, column=1, columnspan=2, sticky="w", pady=2)
+
+        ttk.Label(detail, text=TEXT["settings_proxy_port"]).grid(
+            row=2, column=0, sticky="w", pady=2)
+        self._proxy_port_box = ttk.Spinbox(detail, from_=1, to=65535, width=8,
+                                           textvariable=self._proxy_port_var)
+        self._proxy_port_box.grid(row=2, column=1, sticky="w", pady=2)
+
+        hint = TEXT["settings_proxy_optional"]
+        ttk.Label(detail, text=TEXT["settings_proxy_user"] + " " + hint).grid(
+            row=3, column=0, sticky="w", pady=2)
+        self._proxy_user_entry = ttk.Entry(detail, textvariable=self._proxy_user_var, width=20)
+        self._proxy_user_entry.grid(row=3, column=1, columnspan=2, sticky="w", pady=2)
+
+        ttk.Label(detail, text=TEXT["settings_proxy_password"] + " " + hint).grid(
+            row=4, column=0, sticky="w", pady=2)
+        self._proxy_password_entry = ttk.Entry(detail, textvariable=self._proxy_password_var,
+                                               width=20, show="*")
+        self._proxy_password_entry.grid(row=4, column=1, columnspan=2, sticky="w", pady=2)
+
+        self._proxy_test_button = ttk.Button(detail, text=TEXT["settings_proxy_test"],
+                                             command=self._proxy_test)
+        self._proxy_test_button.grid(row=5, column=0, sticky="w", pady=(4, 6))
+        ttk.Label(detail, textvariable=self._proxy_result_var, wraplength=420,
+                  foreground="#b3261e").grid(row=5, column=1, columnspan=2, sticky="w",
+                                            pady=(4, 6))
+
+    def _load_proxy(self, settings: Settings) -> None:
+        """Restore the three fields into the widgets; junk in the config opens as Automatic."""
+        text = (settings.proxy or "").strip()
+        try:
+            resolved = proxy_util.parse_spec(text)
+        except ValueError:
+            self._proxy_mode_var.set(PROXY_AUTO)
+            self._proxy_note_var.set(TEXT["settings_proxy_junk"].format(value=text))
+            self._proxy_detail.grid_remove()
+            return
+        if resolved is None:
+            self._proxy_mode_var.set(PROXY_AUTO)
+            self._proxy_detail.grid_remove()
+            return
+        if resolved is proxy_util.DIRECT:
+            self._proxy_mode_var.set(PROXY_DIRECT)
+            self._proxy_detail.grid_remove()
+            return
+        self._proxy_mode_var.set(PROXY_MANUAL)
+        self._proxy_type_var.set(PROXY_TYPE_LABELS[resolved.kind])
+        self._proxy_host_var.set(resolved.host)
+        self._proxy_port_programmatic = True
+        self._proxy_port_var.set(str(resolved.port))
+        self._proxy_port_programmatic = False
+        # A port that is still the default for its type may follow the next type change.
+        self._proxy_port_typed = resolved.port != proxy_util.DEFAULT_PORTS[resolved.kind]
+        self._proxy_user_var.set(resolved.username or "")
+        self._proxy_password_var.set(resolved.password or settings.proxy_password or "")
+        self._proxy_detail.grid()
+
+    def _proxy_mode_changed(self) -> None:
+        self._proxy_result_var.set("")
+        if self._proxy_mode_var.get() == PROXY_MANUAL:
+            self._proxy_detail.grid()
+        else:
+            self._proxy_detail.grid_remove()
+
+    def _proxy_type_changed(self) -> None:
+        """New type: re-default the port, but never over one the user typed."""
+        self._proxy_result_var.set("")
+        kind = PROXY_TYPE_VALUES.get(self._proxy_type_var.get())
+        if kind is None or self._proxy_port_typed:
+            return
+        self._proxy_port_programmatic = True
+        self._proxy_port_var.set(str(proxy_util.DEFAULT_PORTS[kind]))
+        self._proxy_port_programmatic = False
+
+    def _proxy_port_written(self, *_args) -> None:
+        if not self._proxy_port_programmatic:
+            self._proxy_port_typed = True
+
+    def _proxy_fields(self) -> tuple[str, str]:
+        """``(spec, error)`` composed from the manual rows; error is a user sentence."""
+        kind = PROXY_TYPE_VALUES.get(self._proxy_type_var.get())
+        if kind is None:  # pragma: no cover - the combobox is read-only
+            return "", TEXT["settings_proxy_bad_type"]
+        host = self._proxy_host_var.get().strip()
+        if not host:
+            return "", TEXT["settings_proxy_no_host"]
+        port_text = self._proxy_port_var.get().strip()
+        if not port_text:
+            port_text = str(proxy_util.DEFAULT_PORTS[kind])
+        username = self._proxy_user_var.get().strip()
+        userinfo = urllib.parse.quote(username, safe="") + "@" if username else ""
+        return f"{kind}://{userinfo}{host}:{port_text}", ""
+
+    def _proxy_endpoint(self, endpoint_box: list) -> str:
+        """Compose and validate the manual rows.  Returns "" when usable, else an error line.
+
+        The parsed endpoint is appended to *endpoint_box* so the caller can use it without a
+        second parse - a list stands in for an out-parameter because this dialog keeps its
+        state in Tk variables.
+        """
+        spec, error = self._proxy_fields()
+        if error:
+            return error
+        try:
+            resolved = proxy_util.parse_spec(spec)
+        except ValueError as exc:
+            return TEXT["settings_proxy_bad"].format(reason=exc)
+        if not isinstance(resolved, proxy_util.ProxyEndpoint):  # pragma: no cover - defensive
+            return TEXT["settings_proxy_bad"].format(reason=spec)
+        endpoint_box.append(resolved)
+        return ""
+
+    def _proxy_test(self) -> None:
+        """Probe the proxy on a worker thread; the answer arrives through _proxy_poll."""
+        if self._proxy_busy:
+            return
+        box: list = []
+        error = self._proxy_endpoint(box)
+        if error:
+            self._error_var.set(error)
+            return
+        self._error_var.set("")
+        endpoint = box[0]
+        # Read everything the worker needs now: it must not touch Tk or the fields later.
+        secret = self._proxy_password_var.get()
+        self._proxy_busy = True
+        self._proxy_deadline = time.monotonic() + PROXY_TEST_TIMEOUT + PROXY_TEST_GRACE
+        self._proxy_result_var.set(TEXT["settings_proxy_testing"])
+        self._proxy_test_button.state(["disabled"])
+        threading.Thread(target=self._proxy_test_worker, args=(endpoint, secret),
+                         name="amdl-proxy-test", daemon=True).start()
+        self._schedule_proxy_poll()
+
+    def _proxy_test_worker(self, endpoint: proxy_util.ProxyEndpoint, secret: str) -> None:
+        try:
+            clean = probe_proxy(endpoint)
+        except proxy_util.ProxyError as exc:
+            # Bind exc as a default: Python deletes the name when the except block ends, and the
+            # lambda only runs later on the Tk thread, where a bare ``exc`` would raise NameError.
+            self._post(lambda exc=exc: self._proxy_test_failed(exc, secret))
+            return
+        except Exception as exc:  # noqa: BLE001 - a stuck "Testing..." line is worse than this
+            self._post(lambda exc=exc: self._proxy_test_failed(exc, secret))
+            return
+        key = "settings_proxy_ok" if clean else "settings_proxy_ok_wants_auth"
+        text = TEXT[key].format(proxy=endpoint.display)
+        self._post(lambda: self._proxy_test_done(text))
+
+    def _proxy_test_failed(self, exc: BaseException, secret: str) -> None:
+        self._proxy_test_done(TEXT["settings_proxy_failed"].format(
+            reason=_safe_reason(exc, secret)))
+
+    def _proxy_test_done(self, message: str) -> None:
+        if self._dismissed:
+            return
+        self._proxy_busy = False
+        self._proxy_result_var.set(message)
+        try:
+            self._proxy_test_button.state(["!disabled"])
+        except tk.TclError:  # pragma: no cover - window went away mid-test
+            pass
+
+    def _post(self, action) -> None:
+        """Thread-safe hand-off: only enqueue, the Tk-thread poll runs the action."""
+        self._proxy_q.put(action)
+
+    def _schedule_proxy_poll(self) -> None:
+        if self._dismissed or self._proxy_poll_id is not None:
+            return
+        try:
+            self._proxy_poll_id = self.window.after(15, self._proxy_poll)
+        except tk.TclError:  # pragma: no cover - window destroyed mid-schedule
+            self._proxy_poll_id = None
+
+    def _proxy_poll(self) -> None:
+        self._proxy_poll_id = None
+        if self._dismissed:
+            return
+        ran = 0
+        while ran < 16:
+            try:
+                action = self._proxy_q.get_nowait()
+            except queue.Empty:
+                break
+            ran += 1
+            try:
+                action()
+            except Exception:  # pragma: no cover - a paint must never kill the loop
+                pass
+        if not self._proxy_busy:
+            return
+        if time.monotonic() > self._proxy_deadline:
+            # The probe thread is wedged (a socket that ignores its timeout, say). Say so and
+            # give the button back rather than polling for the rest of the dialog's life.
+            self._proxy_test_done(TEXT["settings_proxy_failed"].format(
+                reason="the test did not finish"))
+            return
+        self._schedule_proxy_poll()
 
     # -- actions -----------------------------------------------------------
 
@@ -153,6 +528,24 @@ class SettingsDialog:
     def _copy_token(self) -> None:
         self.window.clipboard_clear()
         self.window.clipboard_append(self._token_var.get())
+
+    def _proxy_result(self) -> tuple[str, str, str]:
+        """``(proxy, proxy_password, error)`` for the settings fields.
+
+        Automatic and No proxy deliberately drop both the spec and the password, so an old
+        secret cannot survive a mode switch.
+        """
+        mode = self._proxy_mode_var.get()
+        if mode == PROXY_DIRECT:
+            return "direct", "", ""
+        if mode != PROXY_MANUAL:
+            return "", "", ""
+        box: list = []
+        error = self._proxy_endpoint(box)
+        if error:
+            return "", "", error
+        spec, _ = self._proxy_fields()
+        return proxy_util.normalise_spec(spec), self._proxy_password_var.get(), ""
 
     def _on_ok(self) -> None:
         folder = self._folder_var.get().strip()
@@ -168,9 +561,9 @@ class SettingsDialog:
         theme = THEME_VALUES.get(self._theme_var.get(), "light")
         if theme not in THEMES:  # pragma: no cover - combobox is read-only
             theme = "light"
-        proxy = self._proxy_var.get().strip()
-        if app_update.validate_proxy_setting(proxy) is not None:
-            self._error_var.set(TEXT["settings_proxy_bad"])
+        proxy, proxy_password, proxy_error = self._proxy_result()
+        if proxy_error:
+            self._error_var.set(proxy_error)
             return
         self.result = Settings(
             default_folder=folder,
@@ -184,6 +577,7 @@ class SettingsDialog:
             browser_api=bool(self._api_var.get()),
             api_token=self._token_var.get(),
             proxy=proxy,
+            proxy_password=proxy_password,
             auto_update=self._auto_update_var.get(),
         ).normalized()
         self._destroy()
@@ -193,6 +587,13 @@ class SettingsDialog:
         self._destroy()
 
     def _destroy(self) -> None:
+        self._dismissed = True
+        if self._proxy_poll_id is not None:
+            try:
+                self.window.after_cancel(self._proxy_poll_id)
+            except tk.TclError:  # pragma: no cover - window already gone
+                pass
+            self._proxy_poll_id = None
         try:
             self.window.grab_release()
         except tk.TclError:  # pragma: no cover - window already gone
@@ -204,9 +605,36 @@ class SettingsDialog:
         for name in (
             "_folder_var", "_conns_var", "_concurrent_var", "_clipboard_var",
             "_auto_var", "_startup_var", "_tray_var", "_api_var", "_token_var",
-            "_theme_var", "_proxy_var", "_auto_update_var", "_error_var",
+            "_theme_var", "_auto_update_var", "_error_var",
+            "_proxy_mode_var", "_proxy_type_var", "_proxy_host_var", "_proxy_port_var",
+            "_proxy_user_var", "_proxy_password_var", "_proxy_note_var",
+            "_proxy_result_var",
         ):
             setattr(self, name, None)
+        self._proxy_box = None
+        self._proxy_detail = None
+        self._proxy_note = None
+        self._proxy_type_box = None
+        self._proxy_host_entry = None
+        self._proxy_port_box = None
+        self._proxy_user_entry = None
+        self._proxy_password_entry = None
+        self._proxy_test_button = None
+        self._proxy_mode_buttons = None
 
 
-__all__ = ["SettingsDialog"]
+def _safe_reason(exc: BaseException, secret: str) -> str:
+    """A one-line failure reason for the label, with the password scrubbed and length capped."""
+    text = " ".join(str(exc).split()) or exc.__class__.__name__
+    if secret:
+        text = text.replace(secret, "***")
+        quoted = urllib.parse.quote(secret, safe="")
+        if quoted != secret:
+            text = text.replace(quoted, "***")
+    if len(text) > _MAX_REASON_CHARS:
+        text = text[:_MAX_REASON_CHARS].rstrip() + "..."
+    return text
+
+
+__all__ = ["SettingsDialog", "PROXY_AUTO", "PROXY_DIRECT", "PROXY_MANUAL", "PROXY_MODES",
+           "PROXY_TYPE_LABELS", "PROXY_TYPE_VALUES", "PROXY_TEST_TIMEOUT", "probe_proxy"]

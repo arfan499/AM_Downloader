@@ -90,7 +90,7 @@ class MainWindowTests(ServerTestCase):
     def setUp(self):
         super().setUp()
         self._orig_check = update_mod.check
-        update_mod.check = lambda timeout=10.0: None
+        update_mod.check = lambda timeout=10.0, **kwargs: None
         self.addCleanup(setattr, update_mod, "check", self._orig_check)
         # Profile guard. MainWindow.__init__ reports the outcome of the last update hand-off,
         # and that report *consumes* (reads and unlinks) %LOCALAPPDATA%\AMDownloader\
@@ -429,13 +429,18 @@ class MainWindowTests(ServerTestCase):
 
         finished = threading.Event()
         worker_ident = []
+        seen = {}
 
-        def check(timeout=10.0):
+        def check(timeout=10.0, **kwargs):
+            seen.update(kwargs)
+            seen["timeout"] = timeout
             worker_ident.append(threading.get_ident())
             finished.set()
             return Release()
 
         update_mod.check = check
+        self.window.settings.proxy = "http://127.0.0.1:7897"
+        self.window.settings.proxy_password = "startup-secret"
         main_ident = threading.get_ident()
         handled = []
         show_message = self.window._show_message
@@ -473,6 +478,12 @@ class MainWindowTests(ServerTestCase):
         self.assertEqual(handled[0], main_ident)
         self.assertNotEqual(worker_ident[0], main_ident)
         self.assertIn("99.0.0", self.window._message)
+        # The startup check must reach GitHub through the configured proxy, password included.
+        self.assertEqual(seen["timeout"], 6.0)
+        self.assertEqual(seen["proxy_setting"], "http://127.0.0.1:7897",
+                         "the startup check dropped the proxy setting")
+        self.assertEqual(seen["proxy_password"], "startup-secret",
+                         "the startup check dropped the proxy password")
 
     # -- automatic update: startup download --------------------------------
 
@@ -490,6 +501,7 @@ class MainWindowTests(ServerTestCase):
 
         update_mod.check = lambda timeout=10.0, **kwargs: release
         self.window.settings.proxy = "http://127.0.0.1:7897"
+        self.window.settings.proxy_password = "thread-secret"
         # The prompt itself belongs to the ask-mode test; it must not block this pump.
         with patch.object(update_mod, "prepare", side_effect=fake_prepare) as prepare, \
                 patch.object(self.window, "_prompt_restart", return_value=False):
@@ -504,6 +516,8 @@ class MainWindowTests(ServerTestCase):
         self.assertIs(seen["release"], release)
         self.assertEqual(seen["proxy_setting"], "http://127.0.0.1:7897",
                          "the configured proxy did not reach the update download")
+        self.assertEqual(seen["proxy_password"], "thread-secret",
+                         "the configured proxy password did not reach the update download")
         self.assertTrue(callable(seen["progress"]))
         self.assertIs(seen["cancel"], self.window._update_cancel,
                       "the worker is not tied to the window's shutdown event")
@@ -638,6 +652,32 @@ class MainWindowTests(ServerTestCase):
         self.window.close()
         self.assertTrue(self.window._update_cancel.is_set(),
                         "closing the window leaves the background update downloading")
+
+    def test_update_menu_forwards_both_proxy_fields_to_the_dialog(self):
+        """The manual Update dialog must get the same proxy pair the background paths get."""
+        seen = {}
+
+        class FakeDialog:
+            def __init__(self, parent, on_install, proxy_setting="", proxy_password=""):
+                seen["parent"] = parent
+                seen["on_install"] = on_install
+                seen["proxy_setting"] = proxy_setting
+                seen["proxy_password"] = proxy_password
+                self.window = None
+
+        self.window.settings.proxy = "http://127.0.0.1:7897"
+        self.window.settings.proxy_password = "menu-secret"
+        with patch.object(self.window.root, "wait_window", lambda _w: None), \
+                patch("amdownloader.ui.main_window.UpdateDialog", FakeDialog):
+            self.window._on_update()
+
+        self.assertIs(seen["parent"], self.root)
+        # Bound methods are re-created on each attribute access, so compare by equality, not identity.
+        self.assertEqual(seen["on_install"], self.window.close)
+        self.assertEqual(seen["proxy_setting"], "http://127.0.0.1:7897",
+                         "_on_update dropped the proxy setting")
+        self.assertEqual(seen["proxy_password"], "menu-secret",
+                         "_on_update dropped the proxy password")
 
     def test_download_failure_sets_failed_and_shows_the_headline(self):
         release = self._release()
@@ -1159,12 +1199,13 @@ class QueueBusyTests(unittest.TestCase):
 class AutoUpdateWorkerTests(unittest.TestCase):
     """The thread body: pure marshalling, so it runs without a window at all."""
 
-    def _run(self, prepare, release=None, cancel=None):
+    def _run(self, prepare, release=None, cancel=None, proxy_password=""):
         results = queue.SimpleQueue()
         cancel = cancel if cancel is not None else threading.Event()
         release = release if release is not None else "release"
         with patch.object(update_mod, "prepare", side_effect=prepare) as calls:
-            _auto_update_worker(release, results, "http://127.0.0.1:7897", cancel)
+            _auto_update_worker(release, results, "http://127.0.0.1:7897", cancel,
+                                proxy_password=proxy_password)
         events = []
         while True:
             try:
@@ -1179,11 +1220,13 @@ class AutoUpdateWorkerTests(unittest.TestCase):
         def prepare(release, **kwargs):
             return handoff
 
-        events, calls, cancel = self._run(prepare)
+        events, calls, cancel = self._run(prepare, proxy_password="worker-secret")
 
         self.assertEqual(events, [("ready", handoff)])
         self.assertEqual(calls.call_args.args, ("release",))
         self.assertEqual(calls.call_args.kwargs["proxy_setting"], "http://127.0.0.1:7897")
+        self.assertEqual(calls.call_args.kwargs["proxy_password"], "worker-secret",
+                         "the worker dropped the proxy password before update.prepare")
         self.assertIs(calls.call_args.kwargs["cancel"], cancel)
         self.assertTrue(callable(calls.call_args.kwargs["progress"]))
 

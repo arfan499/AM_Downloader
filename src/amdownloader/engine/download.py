@@ -116,6 +116,13 @@ class EngineConfig:
     max_restarts: int = 2
     part_path: Path | None = None
     progress_every: float = PROGRESS_INTERVAL
+    #: Explicit proxy for every connection this download makes.  "" = resolve from the
+    #: environment, "direct" = never proxy, otherwise a util.proxy spec (http/https/socks4/
+    #: socks4a/socks5 with optional credentials).  Forwarded verbatim to ``HttpConnection``.
+    proxy: str = ""
+    #: Proxy password supplied separately from the spec (settings keep the password out of the
+    #: stored URL).  Empty means the spec carries any credential itself.
+    proxy_password: str = ""
 
 
 class DownloadEngine:
@@ -286,6 +293,7 @@ class DownloadEngine:
         return probe(self.config.url, headers=self.config.headers, auth=self.config.auth,
                      timeout=self.config.timeout,
                      user_agent=self.config.user_agent, stop_event=self.stop_event,
+                     proxy=self.config.proxy, proxy_password=self.config.proxy_password,
                      register_connection=self._register_connection,
                      unregister_connection=self._unregister_connection)
 
@@ -403,6 +411,8 @@ class DownloadEngine:
                 single_stream=single_stream,
                 retry_base=self.config.retry_base,
                 retry_cap=self.config.retry_cap,
+                proxy=self.config.proxy,
+                proxy_password=self.config.proxy_password,
                 register_connection=self._register_connection,
                 unregister_connection=self._unregister_connection,
             )
@@ -534,7 +544,9 @@ class DownloadEngine:
                 writer.reposition(0)
                 fetched = 0
                 try:
-                    connection = HttpConnection(timeout=self.config.timeout)
+                    connection = HttpConnection(timeout=self.config.timeout,
+                                                proxy=self.config.proxy,
+                                                proxy_password=self.config.proxy_password)
                     if not self._register_connection(connection):
                         return False, fetched
                     try:
