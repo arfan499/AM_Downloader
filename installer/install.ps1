@@ -26,7 +26,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $AppName    = 'AM Downloader'
-$Version    = '0.5.1'
+$Version    = '0.5.2'
 $Publisher  = 'Arfan Mahmood'
 $ExeName    = 'AMDownloader.exe'
 
@@ -56,26 +56,48 @@ Write-Host "Installing $AppName $Version"
 Write-Host "  from : $Source"
 Write-Host "  to   : $installDir"
 
-# 1. Copy the application. Remove an existing install first so stale files cannot linger.
-if (Test-Path $installDir) {
-    Write-Host "  removing previous install"
-    Remove-Item $installDir -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item -Path (Join-Path $Source '*') -Destination $installDir -Recurse -Force
+# 1. Stage the new build in a sibling folder and only then swap directories, so a failure
+# part-way through leaves the previous install intact instead of half-copied debris.
+$stagingDir = "$installDir.new"
+$oldDir     = "$installDir.old"
+if (Test-Path $stagingDir) { Remove-Item $stagingDir -Recurse -Force }
+if (Test-Path $oldDir) { Remove-Item $oldDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+$swapped = $false
+try {
+    Copy-Item -Path (Join-Path $Source '*') -Destination $stagingDir -Recurse -Force
 
-# The uninstaller lives inside the install folder so it survives a moved repo.
-$uninstaller = Join-Path $here 'uninstall.ps1'
-if (Test-Path $uninstaller) {
-    Copy-Item $uninstaller (Join-Path $installDir 'uninstall.ps1') -Force
-}
+    # The uninstaller lives inside the install folder so it survives a moved repo.
+    $uninstaller = Join-Path $here 'uninstall.ps1'
+    if (Test-Path $uninstaller) {
+        Copy-Item $uninstaller (Join-Path $stagingDir 'uninstall.ps1') -Force
+    }
 
-# Ship the command-line build alongside the GUI when it is part of the download, so agents
-# and scripts can call it from the same folder (no PATH edit, no admin).
-$cliCandidate = Join-Path (Split-Path -Parent $Source) 'amdl.exe'
-if (Test-Path $cliCandidate) {
-    Copy-Item $cliCandidate (Join-Path $installDir 'amdl.exe') -Force
-    Write-Host "  cli: $installDir\amdl.exe"
+    # Ship the command-line build alongside the GUI when it is part of the download, so agents
+    # and scripts can call it from the same folder (no PATH edit, no admin).
+    $cliCandidate = Join-Path (Split-Path -Parent $Source) 'amdl.exe'
+    if (Test-Path $cliCandidate) {
+        Copy-Item $cliCandidate (Join-Path $stagingDir 'amdl.exe') -Force
+        Write-Host "  cli: $stagingDir\amdl.exe"
+    }
+
+    if (Test-Path $installDir) {
+        Write-Host "  moving the previous install aside"
+        Move-Item -LiteralPath $installDir -Destination $oldDir -Force
+        $swapped = $true
+    }
+    Move-Item -LiteralPath $stagingDir -Destination $installDir -Force
+    Remove-Item $oldDir -Recurse -Force -ErrorAction SilentlyContinue
+} catch {
+    Write-Host "  install failed: $($_.Exception.Message)"
+    if ($swapped -and -not (Test-Path $installDir)) {
+        Move-Item -LiteralPath $oldDir -Destination $installDir -Force
+        Write-Host "  restored the previous install"
+    } elseif ($swapped) {
+        Write-Host "  note: the previous install is still in $oldDir"
+    }
+    if (Test-Path $stagingDir) { Remove-Item $stagingDir -Recurse -Force }
+    exit 1
 }
 
 # 2. Shortcuts.

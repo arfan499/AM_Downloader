@@ -16,6 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from amdownloader import __version__
+from amdownloader.app import update
 from amdownloader.app.controller import STATE_REMOVED, DownloadController, DownloadView
 from amdownloader.app.events import Event, Failed, Finished, LogLine, Progress, StateChanged
 from amdownloader.app.settings import Settings, ensure_api_token, save_settings
@@ -26,7 +28,7 @@ from amdownloader.ui.add_dialog import AddDialog
 from amdownloader.ui.about_dialog import AboutDialog
 from amdownloader.ui.pump import EventPump
 from amdownloader.ui.settings_dialog import SettingsDialog
-from amdownloader.ui.update_dialog import UpdateDialog
+from amdownloader.ui.update_dialog import UpdateDialog, headline_for
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import apply_theme, resolve_mode, tag_colors
 from amdownloader.util.urlutil import is_http_url
@@ -65,6 +67,45 @@ CATEGORY_TEXT_KEYS: dict[str, str] = {
     "failed": "category_failed",
 }
 SIDEBAR_WIDTH = 110
+#: Name of the background auto-update download thread (tests look it up by name).
+AUTO_UPDATE_THREAD = "amdl-update-auto"
+#: Minimum seconds between two auto-update progress messages on the Tk thread.
+AUTO_PROGRESS_INTERVAL_S = 0.25
+#: Download states that must never be interrupted by an automatic app restart.
+BUSY_STATES = ("active", "queued")
+
+
+def queue_is_busy(views) -> bool:
+    """True while any download is active or queued; the updater must not restart then."""
+    return any(getattr(view, "state", "") in BUSY_STATES for view in views)
+
+
+def _auto_update_worker(release, results, proxy_setting: str,
+                        cancel: threading.Event) -> None:
+    """Download a ready update off the Tk thread and marshal events onto ``results``.
+
+    A module-level function so the thread target can never capture the window (and with it
+    Tkinter): it talks to the UI only through the queue of tuples consumed by
+    ``MainWindow._poll_update_result``.
+    """
+    last_tick = 0.0
+
+    def progress(done: int, total) -> None:
+        nonlocal last_tick
+        now = time.monotonic()
+        finished = total is not None and done >= total
+        if not finished and now - last_tick < AUTO_PROGRESS_INTERVAL_S:
+            return
+        last_tick = now
+        results.put(("progress", done, total))
+
+    try:
+        handoff = update.prepare(release, proxy_setting=proxy_setting,
+                                 progress=progress, cancel=cancel)
+    except Exception as exc:  # noqa: BLE001 - surfaced on the Tk thread, never re-raised
+        results.put(("error", exc))
+        return
+    results.put(("ready", handoff))
 
 
 class _ApiAddCallback:
@@ -109,6 +150,13 @@ class MainWindow:
         self._api_callback = _ApiAddCallback(controller, settings.default_folder)
         self._update_results: queue.SimpleQueue[object] = queue.SimpleQueue()
         self._update_poll_id: str | None = None
+        # Automatic-update state: phase is idle | downloading | ready | deferred | installing.
+        self._update_cancel = threading.Event()
+        self._update_handoff: tuple | None = None
+        self._update_version = ""
+        self._update_phase = "idle"
+        self._update_prompted = False
+        self._update_deferred_shown = False
 
         self.root.title(TEXT["app_title"])
         self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
@@ -125,6 +173,7 @@ class MainWindow:
         self._schedule_refresh()
         self._start_local_api()
         self._check_updates_on_start()
+        self._report_pending_update_result()
 
     # -- construction ------------------------------------------------------
 
@@ -529,6 +578,12 @@ class MainWindow:
             self._update_details()
             self._update_status()
         finally:
+            # An auto-mode install deferred behind a busy queue retries on every tick.
+            if self.settings.auto_update == "auto":
+                try:
+                    self._try_auto_install()
+                except Exception:  # noqa: BLE001 - a failed retry must not freeze the table
+                    pass
             # Re-arm even if a refresh raised, so one bad tick never freezes the table.
             self._schedule_refresh()
 
@@ -545,7 +600,7 @@ class MainWindow:
             self._api = None
 
     def _check_updates_on_start(self) -> None:
-        """One quiet check at launch; never blocks the window and never nags twice."""
+        """One quiet check at launch; a newer release then downloads automatically."""
         results = self._update_results
 
         def worker() -> None:
@@ -553,10 +608,11 @@ class MainWindow:
                 from amdownloader.app import update as update_mod
 
                 release = update_mod.check(timeout=6.0)
-            except Exception:  # pragma: no cover - offline is normal
+            except Exception as exc:  # pragma: no cover - offline is normal
+                results.put(("error", exc))
                 return
             if release and release.is_newer:
-                results.put(release)
+                results.put(("release", release))
 
         threading.Thread(target=worker, name="amdl-update-startup", daemon=True).start()
         self._schedule_update_poll()
@@ -566,16 +622,159 @@ class MainWindow:
             self._update_poll_id = self.root.after(100, self._poll_update_result)
 
     def _poll_update_result(self) -> None:
+        """Move update-worker events onto the Tk thread; workers never touch Tk themselves."""
         self._update_poll_id = None
         if self._closed:
             return
         try:
-            release = self._update_results.get_nowait()
-        except queue.Empty:
+            for _ in range(16):
+                try:
+                    event = self._update_results.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle_update_event(event)
+                except Exception:  # noqa: BLE001 - one bad event must not kill the pump
+                    pass
+        finally:
             self._schedule_update_poll()
+
+    def _handle_update_event(self, event) -> None:
+        """Dispatch one queued auto-update event. Runs on the Tk thread only."""
+        if not isinstance(event, tuple) or not event:
             return
-        self._show_message(TEXT["update_available"].format(version=release.version)
-                           + "  " + TEXT["toolbar_update"])
+        kind = event[0]
+        if kind == "release":
+            release = event[1]
+            self._show_message(TEXT["update_available"].format(version=release.version)
+                               + "  " + TEXT["toolbar_update"])
+            self._maybe_start_auto_download(release)
+        elif kind == "progress":
+            self._show_auto_progress(event[1], event[2])
+        elif kind == "ready":
+            self._auto_update_ready(event[1])
+        elif kind == "error":
+            self._auto_update_failed(event[1])
+
+    def _maybe_start_auto_download(self, release) -> None:
+        """Begin the background asset download unless one is already running."""
+        if self._update_phase != "idle" or self._update_cancel.is_set():
+            return
+        url = getattr(release, "portable_url" if update.is_portable() else "setup_url", None)
+        if not url:
+            return  # this release carries no artifact for how we are running
+        self._update_version = release.version
+        self._update_phase = "downloading"
+        threading.Thread(
+            target=_auto_update_worker,
+            args=(release, self._update_results, self.settings.proxy, self._update_cancel),
+            name=AUTO_UPDATE_THREAD, daemon=True).start()
+
+    def _show_auto_progress(self, done: int, total) -> None:
+        version = self._update_version
+        if not total:
+            self._show_message(TEXT["update_auto_progress"].format(
+                version=version, percent="0.0",
+                done=presenters.format_size(done), total=TEXT["not_available"]))
+            return
+        self._show_message(TEXT["update_auto_progress"].format(
+            version=version, percent=f"{presenters.percent_value(done, total):.1f}",
+            done=presenters.format_size(done), total=presenters.format_size(total)))
+
+    def _auto_update_ready(self, handoff: tuple) -> None:
+        self._update_handoff = handoff
+        self._update_phase = "ready"
+        if self.settings.auto_update == "auto":
+            self._try_auto_install()
+        else:
+            self._offer_restart()
+
+    def _auto_update_failed(self, exc: Exception) -> None:
+        if self._update_phase == "downloading":
+            self._update_phase = "failed"
+            self._show_message(TEXT["update_auto_failed"].format(message=headline_for(exc)))
+
+    def _try_auto_install(self) -> None:
+        """Install the ready update automatically, but never over a busy queue."""
+        if self._update_phase not in ("ready", "deferred") or self._update_handoff is None:
+            return
+        if queue_is_busy(self.controller.list()):
+            self._update_phase = "deferred"
+            if not self._update_deferred_shown:
+                self._update_deferred_shown = True
+                self._show_message(TEXT["update_deferred"])
+            return
+        self._perform_restart()
+
+    def _offer_restart(self) -> None:
+        """Ask mode: one restart prompt per ready update, never repeated."""
+        if self._update_prompted or self._update_phase != "ready":
+            return
+        self._update_prompted = True
+        if self._prompt_restart():
+            self._perform_restart()
+
+    def _prompt_restart(self) -> bool:
+        """Modal one-shot restart question; closing the window counts as Later."""
+        if self._closed:
+            return False
+        answer = {"value": False}
+        dialog = tk.Toplevel(self.root)
+        dialog.title(TEXT["app_title"])
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=14)
+        ttk.Label(body, wraplength=self.theme.px(340), justify="left",
+                  text=TEXT["update_ready_restart"].format(
+                      version=self._update_version)).grid(row=0, column=0, columnspan=2)
+        buttons = ttk.Frame(body)
+        buttons.grid(row=1, column=0, columnspan=2, pady=(12, 0))
+
+        def choose(value: bool) -> None:
+            answer["value"] = value
+            dialog.destroy()
+
+        ttk.Button(buttons, text=TEXT["update_restart_now"],
+                   command=lambda: choose(True)).grid(row=0, column=0, padx=6)
+        ttk.Button(buttons, text=TEXT["update_restart_later"],
+                   command=lambda: choose(False)).grid(row=0, column=1, padx=6)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+        dialog.bind("<Escape>", lambda event: choose(False))
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return answer["value"]
+
+    def _perform_restart(self) -> None:
+        """Hand off to the swap script, record the marker, and let the app close."""
+        if self._update_handoff is None:  # pragma: no cover - defensive
+            return
+        portable, downloaded, target = self._update_handoff
+        try:
+            update.launch_swap(portable, downloaded, target)
+        except Exception as exc:  # swap script or process spawn failed
+            self._update_phase = "ready"
+            self._show_message(TEXT["update_auto_failed"].format(message=headline_for(exc)))
+            return
+        self._update_phase = "installing"
+        update.note_pending_update(self._update_version)
+        self.close()
+
+    def _report_pending_update_result(self) -> None:
+        """Tell the user the outcome of the update hand-off noted before the last restart."""
+        try:
+            marker = update.consume_pending_update()
+        except Exception:  # pragma: no cover - marker store must never break startup
+            marker = None
+        if not isinstance(marker, dict):
+            return
+        version = str(marker.get("version") or "")
+        if not version:
+            return
+        if update.is_newer(version, __version__):
+            self._show_message(TEXT["update_rollback_failed"].format(
+                version=version, log=str(update.update_log_path())))
+        else:
+            self._show_message(TEXT["update_updated"].format(version=version))
 
     def _follow_system_theme(self) -> None:
         """Re-theme while the theme is "auto" and Windows switches light/dark."""
@@ -673,7 +872,8 @@ class MainWindow:
                     action=TEXT[action_key], message=exc))
 
     def _on_update(self) -> None:
-        dialog = UpdateDialog(self.root, on_install=self.close)
+        dialog = UpdateDialog(self.root, on_install=self.close,
+                              proxy_setting=self.settings.proxy)
         self.root.wait_window(dialog.window)
         if self._closed:
             return
@@ -776,6 +976,7 @@ class MainWindow:
         if self._closed:
             return
         self._closed = True
+        self._update_cancel.set()  # stop a background auto-update download with the window
         first_error: Exception | None = None
 
         def attempt(action) -> None:

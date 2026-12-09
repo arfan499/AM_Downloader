@@ -10,16 +10,18 @@ from amdownloader import PART_SUFFIX
 APP_DIR_NAME = "AMDownloader"
 
 
-def appdata_dir() -> Path:
+def appdata_dir(create: bool = True) -> Path:
     """Return ``%LOCALAPPDATA%\\AMDownloader`` (created on demand).
 
     Falls back to ``~/.amdownloader`` when ``LOCALAPPDATA`` is unavailable so the engine
-    stays usable under a stripped environment.
+    stays usable under a stripped environment.  ``create=False`` resolves the path without
+    touching the filesystem (for read-only probes such as the update marker).
     """
     base = os.environ.get("LOCALAPPDATA")
     root = Path(base) if base else Path.home() / (".amdownloader")
     root = root / APP_DIR_NAME if base else root
-    root.mkdir(parents=True, exist_ok=True)
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 

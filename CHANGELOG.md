@@ -2,6 +2,37 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.5.2 — 2026-12-09
+
+### Added
+- **Update route fallback.** The updater resolves its route in order — explicit setting,
+  environment, the Windows system proxy, then direct — and retries the alternative when the
+  chosen route fails. Settings has a new **Update proxy** field: blank means automatic, the word
+  `direct` means never proxy, or an explicit `http://host:port`.
+- **Automatic background update.** The update downloads at startup with progress in the status
+  bar. A new **Install automatically** setting (off by default) decides what follows: off asks
+  once to restart, on restarts and installs by itself. The install is deferred while any
+  download is active, so it never interrupts a transfer.
+- **Staged install with rollback.** The new build is staged and swapped, and the previous build
+  is restored if anything fails. Every step is transcribed to
+  `%LOCALAPPDATA%\AMDownloader\update.log`.
+
+### Fixed
+- **The self-updater is rewritten.** The old one was a single request with one 60 s timeout, no
+  retry and no proxy, so it failed with WinError 10060 on networks where the release CDN is
+  blocked. It now uses a short connect timeout with fail-over, a separate per-read stall
+  timeout, exponential backoff with a bounded attempt budget, HTTP Range resume, and
+  Content-Length verification of the finished file.
+- Update failures show a plain sentence instead of a raw Python exception, and the update
+  window has a **Download manually** button that opens the release page.
+- The update window no longer freezes the app during the download: it shows a progress bar and
+  a cancel button.
+
+### Notes
+- Versions before 0.5.2 cannot install this update themselves — their updater is the one being
+  replaced — so 0.5.2 must be installed once by hand. Every update after that happens in the
+  app.
+
 ## 0.5.1 — 2026-12-09
 
 ### Added

@@ -4,22 +4,59 @@ import time
 import tkinter as tk
 import unittest
 import gc
+import json
+import queue
+from dataclasses import replace
+from tkinter import ttk
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 from tests.support import ServerTestCase
+from amdownloader import __version__
 from amdownloader.app import update as update_mod
 from amdownloader.app.controller import DownloadController, DownloadView
 from amdownloader.app.events import EventBus, Progress
 from amdownloader.app.settings import Settings
 from amdownloader.ui.main_window import MainWindow
 from amdownloader.ui.main_window import _ApiAddCallback
+from amdownloader.ui.main_window import (AUTO_PROGRESS_INTERVAL_S, AUTO_UPDATE_THREAD,
+                                         _auto_update_worker, queue_is_busy)
 from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.strings import TEXT
+from amdownloader.util.paths import appdata_dir
 
 def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def dialog_text(widget):
+    """First ttk label text under *widget* - the restart prompt's message line."""
+    for child in widget.winfo_children():
+        if isinstance(child, ttk.Label):
+            text = str(child.cget("text"))
+            if text:
+                return text
+        found = dialog_text(child)
+        if found:
+            return found
+    return ""
+
+
+def find_button(widget, label):
+    """First ttk button under *widget* whose text is *label*.
+
+    Used to answer the restart prompt by invoking its real button, instead of running a
+    nested Tk ``wait_window`` loop inside an ``after`` callback.
+    """
+    for child in widget.winfo_children():
+        if isinstance(child, ttk.Button) and str(child.cget("text")) == label:
+            return child
+        found = find_button(child, label)
+        if found is not None:
+            return found
+    return None
 
 class _FakeRows:
     """Deterministic controller snapshot with recorded per-id command calls."""
@@ -55,6 +92,36 @@ class MainWindowTests(ServerTestCase):
         self._orig_check = update_mod.check
         update_mod.check = lambda timeout=10.0: None
         self.addCleanup(setattr, update_mod, "check", self._orig_check)
+        # Profile guard. MainWindow.__init__ reports the outcome of the last update hand-off,
+        # and that report *consumes* (reads and unlinks) %LOCALAPPDATA%\AMDownloader\
+        # update-pending.json; a completed auto-install writes a new marker there and the real
+        # launch_swap spawns the PowerShell helper that appends update.log. Left alone, every
+        # window built below silently rewrites the developer's own profile. Redirect the marker
+        # store into this test's scratch dir and keep the process launch out of the test.
+        self.pending_marker = self.tmp / "update-pending.json"
+        self.update_log = self.tmp / "update.log"
+        marker_paths = patch.object(update_mod, "pending_update_path",
+                                    return_value=self.pending_marker)
+        marker_paths.start()
+        self.addCleanup(marker_paths.stop)
+        log_paths = patch.object(update_mod, "update_log_path", return_value=self.update_log)
+        log_paths.start()
+        self.addCleanup(log_paths.stop)
+        # note_pending_update stays a record, not a write; launch_swap never starts a process.
+        self.pending_notes = []
+        notes = patch.object(update_mod, "note_pending_update",
+                             side_effect=self.pending_notes.append)
+        notes.start()
+        self.addCleanup(notes.stop)
+        self.swap_calls = []
+
+        def record_swap(portable, downloaded, target):
+            self.swap_calls.append((portable, downloaded, target))
+            return str(self.tmp / "amdl-apply-update.ps1")
+
+        swaps = patch.object(update_mod, "launch_swap", side_effect=record_swap)
+        swaps.start()
+        self.addCleanup(swaps.stop)
         self.server = self.serve(size=2 * 1024 * 1024)
         self.settings = Settings(
             default_folder=str(self.tmp / "downloads"),
@@ -215,6 +282,103 @@ class MainWindowTests(ServerTestCase):
         self.window.category_tree.selection_set(key)
         self.window.category_tree.event_generate("<<TreeviewSelect>>")
 
+    # -- helpers for the automatic-update tests ----------------------------
+
+    def _release(self, version="99.0.0"):
+        """A release carrying both artifacts, so the portable/installed gate always passes."""
+        return update_mod.Release(
+            version=version,
+            page_url=f"https://example.invalid/tag/{version}",
+            portable_url=f"https://example.invalid/AMDownloader-{version}-portable.exe",
+            setup_url=f"https://example.invalid/AMDownloader-{version}-setup.zip",
+        )
+
+    def _wait_for(self, predicate, seconds=10.0):
+        """Bounded Tk pump, same shape as pump_until_state; stops cleanly if the window closed."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            try:
+                self.root.update()
+            except tk.TclError:  # an auto-install closed (and destroyed) the window
+                break
+            time.sleep(0.02)
+        return predicate()
+
+    def _capture_auto_threads(self):
+        """Records every amdl-update-auto thread the window starts and joins them at teardown.
+
+        Registered after a test's patches, so unittest's LIFO cleanups stop those patches only
+        once no worker is still running: a worker left alive past the patch would call the real
+        update.prepare and reach the network.
+        """
+        started = []
+        original_start = threading.Thread.start
+
+        def capture_start(thread, *args, **kwargs):
+            if thread.name == AUTO_UPDATE_THREAD:
+                started.append(thread)
+            return original_start(thread, *args, **kwargs)
+
+        threading.Thread.start = capture_start
+
+        def restore():
+            for thread in started:
+                thread.join(5.0)
+                if thread.is_alive():
+                    raise AssertionError(f"{AUTO_UPDATE_THREAD} outlived the test")
+            threading.Thread.start = original_start
+
+        self.addCleanup(restore)
+        return started
+
+    def _answer_prompt_with(self, text_key):
+        """Answers the real restart dialog by invoking one of its buttons, no nested Tk loop.
+
+        Returns [(dialog, body text)] for every prompt the window actually presented.
+        """
+        prompts = []
+
+        def fake_wait(dialog):
+            prompts.append((dialog, dialog_text(dialog)))
+            button = find_button(dialog, TEXT[text_key])
+            if button is None:
+                raise AssertionError(f"restart dialog has no {TEXT[text_key]!r} button")
+            button.invoke()
+
+        patcher = patch.object(self.root, "wait_window", fake_wait)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return prompts
+
+    def _build_second_window(self):
+        """A second MainWindow over the same root, with close() reduced to the closed flag.
+
+        Lets a test drive the construction-time marker report for real without the window's
+        own shutdown destroying this test's Tk interpreter early.
+        """
+        settings = replace(self.settings, browser_api=False)
+        with patch.object(MainWindow, "close", lambda window: setattr(window, "_closed", True)):
+            second = MainWindow(self.root, self.controller, settings)
+
+        def cleanup():
+            try:
+                second.pump.stop()
+            except Exception:
+                pass
+            for attr in ("_refresh_id", "_update_poll_id", "_clipboard_after_id"):
+                callback_id = getattr(second, attr, None)
+                setattr(second, attr, None)
+                if callback_id is not None:
+                    try:
+                        self.root.after_cancel(callback_id)
+                    except tk.TclError:
+                        pass
+
+        self.addCleanup(cleanup)
+        return second
+
     def test_window_shows_and_completes_a_download(self):
         self.controller.add(self.server.url("/file.bin"))
         values = self.pump_until_state("complete")
@@ -309,6 +473,204 @@ class MainWindowTests(ServerTestCase):
         self.assertEqual(handled[0], main_ident)
         self.assertNotEqual(worker_ident[0], main_ident)
         self.assertIn("99.0.0", self.window._message)
+
+    # -- automatic update: startup download --------------------------------
+
+    def test_newer_release_downloads_on_the_auto_update_thread(self):
+        """A newer release at startup silently starts the asset download off the Tk thread."""
+        release = self._release()
+        handoff = (False, self.tmp / "AMDownloader-update.zip", self.tmp / "AMDownloader.exe")
+        seen = {}
+
+        def fake_prepare(target, **kwargs):
+            seen["release"] = target
+            seen.update(kwargs)
+            kwargs["progress"](1024 * 1024, 4 * 1024 * 1024)
+            return handoff
+
+        update_mod.check = lambda timeout=10.0, **kwargs: release
+        self.window.settings.proxy = "http://127.0.0.1:7897"
+        # The prompt itself belongs to the ask-mode test; it must not block this pump.
+        with patch.object(update_mod, "prepare", side_effect=fake_prepare) as prepare, \
+                patch.object(self.window, "_prompt_restart", return_value=False):
+            started = self._capture_auto_threads()
+            self.window._check_updates_on_start()
+            self.assertTrue(self._wait_for(lambda: self.window._update_phase == "ready"),
+                            f"auto update never reached ready (phase {self.window._update_phase})")
+
+        self.assertEqual(len(started), 1, f"expected exactly one {AUTO_UPDATE_THREAD} thread")
+        self.assertEqual(started[0].name, AUTO_UPDATE_THREAD)
+        self.assertEqual(prepare.call_count, 1)
+        self.assertIs(seen["release"], release)
+        self.assertEqual(seen["proxy_setting"], "http://127.0.0.1:7897",
+                         "the configured proxy did not reach the update download")
+        self.assertTrue(callable(seen["progress"]))
+        self.assertIs(seen["cancel"], self.window._update_cancel,
+                      "the worker is not tied to the window's shutdown event")
+        self.assertIn("99.0.0", self.window._message)
+        self.assertIn("25.0%", self.window._message)
+        self.window._update_status()
+        self.assertIn("99.0.0", self.window._status_var.get())
+        self.assertIn("25.0%", self.window._status_var.get())
+
+    # -- automatic update: ask mode ----------------------------------------
+
+    def test_ask_mode_prompts_once_and_answering_later_never_restarts(self):
+        release = self._release()
+        handoff = (False, self.tmp / "AMDownloader-update.zip", self.tmp / "AMDownloader.exe")
+        update_mod.check = lambda timeout=10.0, **kwargs: release
+        self.assertEqual(self.window.settings.auto_update, "ask",
+                         "ask must remain the default update mode")
+
+        prompts = self._answer_prompt_with("update_restart_later")
+        with patch.object(update_mod, "prepare", return_value=handoff):
+            self._capture_auto_threads()
+            self.window._check_updates_on_start()
+            self.assertTrue(self._wait_for(lambda: len(prompts) == 1),
+                            "the restart prompt never appeared once the update was ready")
+
+        dialog, body = prompts[0]
+        self.assertIn("99.0.0", body, "the prompt does not name the version being installed")
+        self.assertFalse(dialog.winfo_exists(), "the prompt was left open after answering")
+        self.assertEqual(self.window._update_phase, "ready")
+        self.assertEqual(self.swap_calls, [], "answering Later must not hand off to the swap script")
+        self.assertEqual(self.pending_notes, [])
+        self.assertFalse(self.window._closed)
+
+        # A second ready event for the same update must not ask the user again.
+        self.window._handle_update_event(("ready", handoff))
+        self.assertEqual(len(prompts), 1, "the restart prompt appeared more than once")
+
+    # -- automatic update: auto mode ---------------------------------------
+
+    def test_auto_mode_installs_without_asking_while_the_queue_is_idle(self):
+        release = self._release()
+        handoff = (True, self.tmp / "AMDownloader-update.exe", self.tmp / "AMDownloader.exe")
+        self.window.settings.auto_update = "auto"
+
+        prompts = self._answer_prompt_with("update_restart_later")
+        with patch.object(update_mod, "prepare", return_value=handoff):
+            started = self._capture_auto_threads()
+            self.window._handle_update_event(("release", release))
+            self.assertEqual(len(started), 1)
+            self.assertTrue(self._wait_for(lambda: self.window._closed),
+                            "auto mode never completed the hand-off")
+
+        self.assertEqual(prompts, [], "auto mode asked the user instead of installing")
+        self.assertEqual(self.swap_calls, [handoff],
+                         "launch_swap did not receive the prepare() hand-off tuple")
+        self.assertEqual(self.pending_notes, [release.version],
+                         "the next start was not told which version to expect")
+        self.assertEqual(self.window._update_phase, "installing")
+
+    def test_auto_mode_defers_over_a_busy_queue_and_installs_when_it_clears(self):
+        rows = self._use_fake_rows(self._view("a", "active"))
+        release = self._release()
+        handoff = (False, self.tmp / "AMDownloader-update.zip", self.tmp / "AMDownloader.exe")
+        self.window.settings.auto_update = "auto"
+        self.window._prompt_restart = lambda: self.fail("auto mode must not prompt")
+
+        messages = []
+        original_show = self.window._show_message
+
+        def record(message):
+            messages.append(message)
+            original_show(message)
+
+        self.window._show_message = record
+        with patch.object(update_mod, "prepare", return_value=handoff):
+            self._capture_auto_threads()
+            self.window._handle_update_event(("release", release))
+            self.assertTrue(self._wait_for(lambda: self.window._update_phase == "deferred"),
+                            "an active download did not defer the install")
+
+        self.assertEqual(self.swap_calls, [], "the swap started while a download was active")
+        self.assertEqual(messages.count(TEXT["update_deferred"]), 1)
+        # Still busy: another retry neither repeats the notice nor installs.
+        self.window._try_auto_install()
+        self.assertEqual(messages.count(TEXT["update_deferred"]), 1,
+                         "the deferred notice was repeated on every retry")
+        self.assertEqual(self.swap_calls, [])
+        # Once the queue is clear the same ready hand-off installs on its own.
+        rows.views = [self._view("a", "complete")]
+        self.window._try_auto_install()
+        self.assertEqual(self.swap_calls, [handoff])
+        self.assertEqual(self.pending_notes, [release.version])
+        self.assertEqual(self.window._update_phase, "installing")
+        self.assertTrue(self.window._closed)
+
+    # -- automatic update: reporting the result of the last hand-off --------
+
+    def test_pending_marker_at_construction_reports_a_successful_update(self):
+        """The swap finished: the marker's version is the one now running."""
+        self.pending_marker.write_text(
+            json.dumps({"version": __version__, "from": "0.4.0"}), encoding="utf-8")
+        window = self._build_second_window()
+
+        self.assertEqual(window._message, TEXT["update_updated"].format(version=__version__))
+        self.assertFalse(self.pending_marker.exists(), "the marker survived the report")
+        self.assertEqual(self.swap_calls, [])
+        self.assertEqual(self.pending_notes, [])
+
+    def test_pending_marker_with_a_failed_swap_names_the_update_log(self):
+        """The marker names a version still newer than this run: the swap helper failed.
+
+        update_rollback_failed points the user at update.log, and the path it shows must be
+        the redirected one, never a path this suite invented.
+        """
+        self.update_log.write_text("FAILED the installer exited 1\n", encoding="utf-8")
+        self.pending_marker.write_text(
+            json.dumps({"version": "99.0.0", "from": __version__}), encoding="utf-8")
+        self.window._report_pending_update_result()  # the last step of MainWindow.__init__
+
+        self.assertEqual(
+            self.window._message,
+            TEXT["update_rollback_failed"].format(version="99.0.0", log=str(self.update_log)))
+        self.assertIn("FAILED the installer exited 1", self.update_log.read_text(encoding="utf-8"))
+        self.assertFalse(self.pending_marker.exists(), "the marker survived the report")
+        self.assertNotIn(str(appdata_dir(create=False)), self.window._message,
+                         "the report leaked the real profile directory")
+
+    # -- automatic update: shutdown and failure ----------------------------
+
+    def test_close_signals_the_auto_update_cancel_event(self):
+        self.assertFalse(self.window._update_cancel.is_set())
+        self.window.close()
+        self.assertTrue(self.window._update_cancel.is_set(),
+                        "closing the window leaves the background update downloading")
+
+    def test_download_failure_sets_failed_and_shows_the_headline(self):
+        release = self._release()
+        failure = update_mod.UpdateConnectError("no route to the release CDN")
+
+        with patch.object(update_mod, "prepare", side_effect=failure):
+            self._capture_auto_threads()
+            self.window._handle_update_event(("release", release))
+            self.assertTrue(self._wait_for(lambda: self.window._update_phase == "failed"),
+                            "the worker's error never reached the Tk thread")
+
+        self.assertEqual(self.window._message,
+                         TEXT["update_auto_failed"].format(message=TEXT["update_failed_connect"]))
+        self.assertEqual(self.swap_calls, [])
+        self.assertEqual(self.pending_notes, [])
+        self.assertFalse(self.window._closed)
+
+    def test_startup_phase_error_stays_silent(self):
+        """A failed launch-time check is normal (offline); it must not bother the user."""
+        shown = []
+        self.window._show_message = shown.append
+
+        with patch("amdownloader.ui.main_window.messagebox.showerror") as show_error, \
+                patch("amdownloader.ui.main_window.messagebox.showwarning") as show_warning:
+            self.window._handle_update_event(("error", update_mod.UpdateTransferError("offline")))
+
+        self.assertEqual(shown, [], "a startup-phase failure was surfaced to the user")
+        show_error.assert_not_called()
+        show_warning.assert_not_called()
+        self.assertEqual(self.window._update_phase, "idle")
+        self.assertEqual(self.window._message, "")
+        self.window._update_status()
+        self.assertNotIn("update", self.window._status_var.get().lower())
 
     def test_settings_dialog_round_trips(self):
         dialog = SettingsDialog(self.root, self.settings)
@@ -772,6 +1134,89 @@ class MainWindowTests(ServerTestCase):
         self.assertFalse(self._enabled("toolbar_remove"))
         self.assertNotIn("b", self.window._live,
                          "a row gone from the controller kept its progress sample")
+
+
+class QueueBusyTests(unittest.TestCase):
+    """The guard that stops an automatic restart in front of live downloads (no Tk needed)."""
+
+    def _views(self, *states):
+        return [SimpleNamespace(state=state) for state in states]
+
+    def test_every_state_has_a_fixed_answer(self):
+        for state in ("active", "queued"):
+            self.assertTrue(queue_is_busy(self._views(state)), f"{state} must block a restart")
+        for state in ("paused", "complete", "failed", "canceled", "removed", ""):
+            self.assertFalse(queue_is_busy(self._views(state)), f"{state} must not block")
+
+    def test_empty_queue_and_rows_without_a_state_are_not_busy(self):
+        self.assertFalse(queue_is_busy([]))
+        self.assertFalse(queue_is_busy([SimpleNamespace(name="no state attribute")]))
+
+    def test_one_busy_row_out_of_many_blocks(self):
+        self.assertTrue(queue_is_busy(self._views("complete", "paused", "queued")))
+
+
+class AutoUpdateWorkerTests(unittest.TestCase):
+    """The thread body: pure marshalling, so it runs without a window at all."""
+
+    def _run(self, prepare, release=None, cancel=None):
+        results = queue.SimpleQueue()
+        cancel = cancel if cancel is not None else threading.Event()
+        release = release if release is not None else "release"
+        with patch.object(update_mod, "prepare", side_effect=prepare) as calls:
+            _auto_update_worker(release, results, "http://127.0.0.1:7897", cancel)
+        events = []
+        while True:
+            try:
+                events.append(results.get_nowait())
+            except queue.Empty:
+                break
+        return events, calls, cancel
+
+    def test_success_publishes_one_ready_event_with_the_handoff(self):
+        handoff = (True, Path("AMDownloader-update.exe"), Path("AMDownloader.exe"))
+
+        def prepare(release, **kwargs):
+            return handoff
+
+        events, calls, cancel = self._run(prepare)
+
+        self.assertEqual(events, [("ready", handoff)])
+        self.assertEqual(calls.call_args.args, ("release",))
+        self.assertEqual(calls.call_args.kwargs["proxy_setting"], "http://127.0.0.1:7897")
+        self.assertIs(calls.call_args.kwargs["cancel"], cancel)
+        self.assertTrue(callable(calls.call_args.kwargs["progress"]))
+
+    def test_failure_publishes_an_error_event_and_never_raises_on_the_thread(self):
+        failure = update_mod.UpdateConnectError("could not connect")
+
+        def prepare(release, **kwargs):
+            raise failure
+
+        events, _, _ = self._run(prepare)
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "error")
+        self.assertIs(events[0][1], failure)
+
+    def test_progress_is_throttled_and_the_final_sample_always_gets_through(self):
+        handoff = (False, Path("u.zip"), Path("AMDownloader.exe"))
+        steps = [(1 * 1024 * 1024, 8 * 1024 * 1024),
+                 (2 * 1024 * 1024, 8 * 1024 * 1024),
+                 (8 * 1024 * 1024, 8 * 1024 * 1024)]
+
+        def prepare(release, **kwargs):
+            for done, total in steps:
+                kwargs["progress"](done, total)
+            return handoff
+
+        events, _, _ = self._run(prepare)
+        delivered = [event[1:] for event in events if event[0] == "progress"]
+
+        self.assertEqual(AUTO_PROGRESS_INTERVAL_S, 0.25)
+        self.assertEqual(delivered, [steps[0], steps[2]],
+                         "the first and the completing sample must show, the burst must not")
+        self.assertEqual(events[-1], ("ready", handoff))
 
 
 if __name__ == "__main__":

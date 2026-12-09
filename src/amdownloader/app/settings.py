@@ -17,6 +17,9 @@ from amdownloader.util.paths import appdata_dir, default_download_dir
 
 CONFIG_NAME = "config.json"
 THEMES = ("light", "dark", "auto")
+#: Allowed values of ``Settings.auto_update``: "ask" prompts once when the update is
+#: downloaded; "auto" installs by itself as soon as no download is transferring.
+AUTO_UPDATE_MODES = ("ask", "auto")
 MIN_CONNS = 1
 MAX_CONNS = 999
 MIN_CONCURRENT = 1
@@ -42,6 +45,11 @@ class Settings:
     browser_api: bool = True
     api_port: int = 47823
     api_token: str = ""
+    #: Update proxy: "" = auto, "direct" = never proxy, otherwise an http://host:port URL.
+    proxy: str = ""
+    #: Automatic self-update: "ask" = download silently, prompt once to restart;
+    #: "auto" = download silently and restart by itself when no download is transferring.
+    auto_update: str = "ask"
 
     def normalized(self) -> "Settings":
         """Return a copy with every field inside its legal range."""
@@ -59,7 +67,28 @@ class Settings:
             browser_api=True if self.browser_api is None else bool(self.browser_api),
             api_port=_clamp(self.api_port, 1024, 65535, 47823),
             api_token=str(self.api_token or ""),
+            proxy=_normalize_proxy(self.proxy),
+            auto_update=_normalize_auto_update(self.auto_update),
         )
+
+
+def _normalize_auto_update(value: object) -> str:
+    """One of :data:`AUTO_UPDATE_MODES`; anything unrecognised falls back to ``"ask"`` so a
+    hand-edited config can never silently enable an automatic restart."""
+    text = str(value or "").strip().lower()
+    return text if text in AUTO_UPDATE_MODES else "ask"
+
+
+def _normalize_proxy(value: object) -> str:
+    """Trim the proxy field and canonicalise ``direct``/``none``; an explicit URL is kept as
+    typed (a malformed one is rejected in the dialog, not here, so a hand-edited config
+    never crashes startup)."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.lower() in ("direct", "none"):
+        return "direct"
+    return text
 
 
 def _clamp(value: object, low: int, high: int, fallback: int) -> int:
@@ -141,6 +170,7 @@ def save_settings(settings: Settings, path: str | os.PathLike[str] | None = None
 
 
 __all__ = [
+    "AUTO_UPDATE_MODES",
     "CONFIG_NAME",
     "MAX_CONCURRENT",
     "MAX_CONNS",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from amdownloader.app import update as app_update
 from amdownloader.app.settings import (
     MAX_CONCURRENT,
     MAX_CONNS,
@@ -51,6 +52,8 @@ class SettingsDialog:
         self._tray_var = tk.BooleanVar(value=settings.close_to_tray)
         self._api_var = tk.BooleanVar(value=settings.browser_api)
         self._token_var = tk.StringVar(value=settings.api_token)
+        self._proxy_var = tk.StringVar(value=settings.proxy)
+        self._auto_update_var = tk.StringVar(value=settings.auto_update)
         self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
                                                             TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
@@ -103,17 +106,33 @@ class SettingsDialog:
         theme_labels = list(THEME_LABELS.values())
         ttk.Combobox(self.window, textvariable=self._theme_var, values=theme_labels,
                      state="readonly", width=22).grid(row=8, column=1, sticky="w", pady=4)
+        ttk.Label(self.window, text=TEXT["settings_proxy"]).grid(
+            row=9, column=0, sticky="w", padx=10, pady=4)
+        ttk.Entry(self.window, textvariable=self._proxy_var, width=30).grid(
+            row=9, column=1, columnspan=2, sticky="ew", padx=(0, 10), pady=4)
+
+        ttk.Label(self.window, text=TEXT["settings_auto_update"]).grid(
+            row=10, column=0, sticky="nw", padx=10, pady=4)
+        auto_update_frame = ttk.Frame(self.window)
+        auto_update_frame.grid(row=10, column=1, columnspan=2, sticky="w", pady=4)
+        ttk.Radiobutton(auto_update_frame, text=TEXT["settings_auto_update_ask"],
+                        variable=self._auto_update_var, value="ask").grid(
+            row=0, column=0, sticky="w")
+        ttk.Radiobutton(auto_update_frame, text=TEXT["settings_auto_update_auto"],
+                        variable=self._auto_update_var, value="auto").grid(
+            row=1, column=0, sticky="w")
+
         ttk.Label(
             self.window,
             text=TEXT["settings_theme_current"].format(
                 mode=resolve_mode(settings.theme).capitalize()),
-        ).grid(row=9, column=1, columnspan=2, sticky="w", padx=(0, 10))
+        ).grid(row=11, column=1, columnspan=2, sticky="w", padx=(0, 10))
 
         ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
-            row=10, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+            row=12, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
 
         buttons = ttk.Frame(self.window)
-        buttons.grid(row=11, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
+        buttons.grid(row=13, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
         ttk.Button(buttons, text=TEXT["settings_ok"], command=self._on_ok).grid(
             row=0, column=0, padx=(0, 6))
         ttk.Button(buttons, text=TEXT["settings_cancel"], command=self._on_cancel).grid(
@@ -149,6 +168,10 @@ class SettingsDialog:
         theme = THEME_VALUES.get(self._theme_var.get(), "light")
         if theme not in THEMES:  # pragma: no cover - combobox is read-only
             theme = "light"
+        proxy = self._proxy_var.get().strip()
+        if app_update.validate_proxy_setting(proxy) is not None:
+            self._error_var.set(TEXT["settings_proxy_bad"])
+            return
         self.result = Settings(
             default_folder=folder,
             max_conns=max(MIN_CONNS, min(MAX_CONNS, conns)),
@@ -160,6 +183,8 @@ class SettingsDialog:
             close_to_tray=bool(self._tray_var.get()),
             browser_api=bool(self._api_var.get()),
             api_token=self._token_var.get(),
+            proxy=proxy,
+            auto_update=self._auto_update_var.get(),
         ).normalized()
         self._destroy()
 
@@ -179,7 +204,7 @@ class SettingsDialog:
         for name in (
             "_folder_var", "_conns_var", "_concurrent_var", "_clipboard_var",
             "_auto_var", "_startup_var", "_tray_var", "_api_var", "_token_var",
-            "_theme_var", "_error_var",
+            "_theme_var", "_proxy_var", "_auto_update_var", "_error_var",
         ):
             setattr(self, name, None)
 

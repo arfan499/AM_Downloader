@@ -29,6 +29,35 @@ TEXT: dict[str, str] = {    # window
     "update_install": "Download and install",
     "update_check": "Check again",
     "update_confirm": "The app will close, install the update and start again. Continue?",
+    # update install progress
+    "update_progress": "Downloading the update... {done} of {total}",
+    "update_progress_indeterminate": "Downloading the update...",
+    "update_finished": "Downloaded. Restarting to install...",
+    "update_cancel": "Cancel",
+    "update_cancelling": "Cancelling...",
+    "update_canceled": "Update canceled.",
+    "update_manual": "Download manually",
+    "update_details": "Show details",
+    # failure headlines (raw exception only in the details box, never here)
+    "update_failed_connect": "Could not reach the update server.",
+    "update_failed_transfer": "The update download was interrupted.",
+    "update_failed_size": "The downloaded update is incomplete or corrupted.",
+    "update_failed_http": "The update server refused the download.",
+    "update_failed_generic": "The update could not be installed.",
+    "update_failed_hint": "A proxy may be needed (set it in Settings), or you can download "
+                          "the update manually from the releases page.",
+    "update_details_title": "Update error details",
+    # automatic background update
+    "update_auto_progress": "Downloading update {version}... {percent}% ({done} of {total})",
+    "update_auto_failed": "The automatic update download failed: {message}",
+    "update_ready_restart": "AM Downloader {version} is ready - restart to finish the update?",
+    "update_restart_now": "Restart now",
+    "update_restart_later": "Later",
+    "update_ready_hint": "Update {version} is ready. Use Update in the toolbar to install it.",
+    "update_deferred": "Update ready - installing as soon as the downloads finish.",
+    "update_updated": "AM Downloader has been updated to {version}.",
+    "update_rollback_failed": "The automatic update to {version} failed. The previous version "
+                              "is running again. Details: {log}",
     # browser hand-off
     "settings_browser_api": "Accept downloads from the browser extension",
     "settings_api_port": "Browser API port:",
@@ -103,6 +132,12 @@ TEXT: dict[str, str] = {    # window
     "settings_startup_failed": "Windows refused to register the startup entry. "
                                "The setting has been turned back off.",
     "settings_theme": "Theme:",
+    "settings_proxy": "Update proxy (blank = auto, \"direct\" = none):",
+    "settings_auto_update": "Automatic updates:",
+    "settings_auto_update_ask": "Ask before restarting to install",
+    "settings_auto_update_auto": "Install automatically when no download is running",
+    "settings_proxy_bad": "Enter a proxy like http://host:port, the word \"direct\", or leave "
+                          "it blank for automatic.",
     "settings_theme_light": "Light",
     "settings_theme_dark": "Dark",
     "settings_theme_auto": "Auto (follow Windows)",
