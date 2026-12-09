@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import secrets
+import socket
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -75,6 +77,8 @@ class LocalApi:
             def _json(self, status: int, payload: dict[str, Any]) -> None:
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 # Any extension origin may preflight; the token is the actual gate.
@@ -104,21 +108,67 @@ class LocalApi:
                 self._json(404, {"ok": False, "error": "unknown endpoint"})
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path.split("?")[0] != "/add":
-                    self._json(404, {"ok": False, "error": "unknown endpoint"})
+                lengths = self.headers.get_all("Content-Length", [])
+                transfer_encodings = self.headers.get_all("Transfer-Encoding", [])
+                if (transfer_encodings or len(lengths) > 1
+                        or (lengths and ("," in lengths[0]
+                                         or not lengths[0].isascii()
+                                         or not lengths[0].isdecimal()))):
+                    self.close_connection = True
                     return
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    self._json(400, {"ok": False, "error": "bad Content-Length"})
-                    return
-                if length <= 0 or length > MAX_BODY_BYTES:
+                raw_length = lengths[0] if lengths else None
+                digits = raw_length.lstrip("0") if raw_length is not None else ""
+                if len(digits) > len(str(MAX_BODY_BYTES)) or (
+                        len(digits) == len(str(MAX_BODY_BYTES))
+                        and digits > str(MAX_BODY_BYTES)):
+                    length = MAX_BODY_BYTES + 1
+                else:
+                    length = int(digits) if digits else 0
+                is_add = self.path.split("?")[0] == "/add"
+                if not is_add:
+                    self.close_connection = True
+                    if length > MAX_BODY_BYTES:
+                        self._json(404, {"ok": False, "error": "unknown endpoint"})
+                        return
+                elif length <= 0 or length > MAX_BODY_BYTES:
+                    self.close_connection = True
                     self._json(400, {"ok": False, "error": "body missing or too large"})
                     return
-                # Read the body before any reply: answering an unread request makes Windows
-                # reset the connection, and the client sees a ConnectionAbortedError instead
-                # of the 401 we actually sent.
-                raw_body = self.rfile.read(length)
+                raw_body = b""
+                if length:
+                    old_timeout = self.connection.gettimeout()
+                    deadline = time.monotonic() + 2.0
+                    try:
+                        body = bytearray()
+                        while len(body) < length:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                self.close_connection = True
+                                return
+                            self.connection.settimeout(remaining)
+                            # read1 performs at most one underlying read; read(n) may
+                            # issue multiple recv calls under the same socket timeout.
+                            chunk = self.rfile.read1(min(4096, length - len(body)))
+                            if not chunk:
+                                self.close_connection = True
+                                return
+                            body.extend(chunk)
+                        raw_body = bytes(body)
+                    except (socket.timeout, OSError):
+                        self.close_connection = True
+                        return
+                    finally:
+                        try:
+                            self.connection.settimeout(old_timeout)
+                        except OSError:
+                            self.close_connection = True
+                    if len(raw_body) != length:
+                        self.close_connection = True
+                        return
+                if not is_add:
+                    self._json(404, {"ok": False, "error": "unknown endpoint"})
+                    return
+                # Drain a complete /add body before replying, including on auth failure.
                 if self.headers.get(TOKEN_HEADER, "") != api.token:
                     self._json(401, {"ok": False, "error": "bad or missing token"})
                     return

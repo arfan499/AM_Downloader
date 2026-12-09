@@ -2,6 +2,26 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.5.1 — 2026-12-09
+
+### Added
+- **Multi-row selection with batch actions.** Select several downloads (Ctrl+click, Shift+click,
+  or Ctrl+A for the visible rows) and Pause, Resume or Remove them together. A batch Remove asks
+  for confirmation first and never touches files already on disk; the single-row path is unchanged.
+- **Category sidebar** on the left: All, Active, Queued, Paused, Completed and Failed, each with a
+  live count that updates on every refresh. It only filters the table and never commands the engine.
+- **Connections default raised from 8 to 64** per download (`max_conns`). The automatic tuner still
+  decides how many connections a download actually uses, so a server that gains nothing from more
+  is not flooded.
+
+### Fixed
+- Hardened controller and download lifecycle handling, including cleanup and cancellation paths.
+- Hardened HTTP connection handling: socket ownership and abort in `httpc`, and server-side
+  request-body framing in `local_api`.
+- Made GUI teardown more reliable by draining scheduled work and stopping background UI updates.
+- **A connection dropped mid-body now resumes** from the bytes already on disk instead of failing
+  after a fixed number of reconnects; a genuinely stuck connection still fails fast.
+
 ## 0.5.0 — 2026-12-04
 
 ### Added

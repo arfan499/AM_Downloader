@@ -52,6 +52,15 @@ TEXT: dict[str, str] = {    # window
     "column_eta": "ETA",
     "column_state": "State",
     "column_host": "Host",
+    # category sidebar
+    "sidebar_title": "Categories",
+    "category_all": "All",
+    "category_active": "Active",
+    "category_queued": "Queued",
+    "category_paused": "Paused",
+    "category_completed": "Completed",
+    "category_failed": "Failed",
+    "category_count": "{label} ({count})",
     # details pane
     "details_title": "Selected download",
     "details_file": "File:",
@@ -64,6 +73,7 @@ TEXT: dict[str, str] = {    # window
     "details_state": "State:",
     "details_error": "Error:",
     "details_none": "Select a download to see its details.",
+    "details_multi": "{count} selected, total size {size}, speed {speed}",
     # status bar
     "status_empty": "Ready",
     # add dialog
@@ -104,6 +114,10 @@ TEXT: dict[str, str] = {    # window
     "error_title": "AM Downloader",
     "status_finished": "Finished: {name}",
     "status_failed": "Failed: {message}",
+    "batch_rejected": "{action} failed: {message}",
+    "remove_batch_confirm": "Remove {count} downloads from the list?\n\n"
+                            "Files already on disk are left untouched; this only forgets "
+                            "the download records and their resume state.",
     "open_folder_failed": "Could not open the folder:\n{path}",
     "add_rejected": "The download was not added:\n{message}",
     "settings_rejected": "The settings were not saved:\n{message}",

@@ -11,6 +11,10 @@ class DownloadError(Exception):
     """Base class for every engine-level failure."""
 
 
+class EngineStuckError(DownloadError):
+    """One or more network workers survived bounded shutdown joins."""
+
+
 class TransientError(DownloadError):
     """A failure worth retrying: timeout, reset, incomplete body, 5xx."""
 

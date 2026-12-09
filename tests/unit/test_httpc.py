@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import http.server
+import threading
 import unittest
+from unittest.mock import patch
 
 from amdownloader.engine.httpc import (
     HttpConnection,
@@ -13,10 +16,183 @@ from amdownloader.engine.httpc import (
     proxy_from_env,
     range_header,
 )
+from amdownloader.engine.httpc import Response, _ClosingHTTPConnection
 from amdownloader.util.urlutil import host_key, resolve_redirect, split_url, strip_credentials
 
 
 class HeaderTests(unittest.TestCase):
+    def test_socket_closed_when_connect_setup_fails(self) -> None:
+        class TrackedSocket:
+            closed = False
+
+            def settimeout(self, _timeout: float) -> None:
+                pass
+
+            def setsockopt(self, *_args: object) -> None:
+                raise OSError("setup failed")
+
+            def close(self) -> None:
+                self.closed = True
+
+        tracked = TrackedSocket()
+        conn = _ClosingHTTPConnection("example.test")
+        with patch.object(conn, "_create_connection", return_value=tracked):
+            with self.assertRaisesRegex(OSError, "setup failed"):
+                conn.connect()
+        self.assertTrue(tracked.closed)
+        self.assertIsNone(conn.sock)
+
+    def test_setup_error_survives_socket_close_error(self) -> None:
+        class TrackedSocket:
+            closed = False
+
+            def settimeout(self, _timeout: float) -> None:
+                pass
+
+            def setsockopt(self, *_args: object) -> None:
+                raise OSError("setup failed")
+
+            def close(self) -> None:
+                self.closed = True
+                raise RuntimeError("close failed")
+
+        tracked = TrackedSocket()
+        conn = _ClosingHTTPConnection("example.test")
+        with patch.object(conn, "_create_connection", return_value=tracked):
+            with self.assertRaisesRegex(OSError, "setup failed"):
+                conn.connect()
+        self.assertTrue(tracked.closed)
+        self.assertIsNone(conn.sock)
+
+    def test_request_setup_failure_closes_socket_and_translates_error(self) -> None:
+        class TrackedSocket:
+            closed = False
+
+            def settimeout(self, _timeout: float) -> None:
+                pass
+
+            def setsockopt(self, *_args: object) -> None:
+                raise OSError("setup failed")
+
+            def close(self) -> None:
+                self.closed = True
+
+        tracked = TrackedSocket()
+        client = HttpConnection(environ={})
+        with patch("http.client.socket.create_connection", return_value=tracked):
+            with self.assertRaisesRegex(Exception, "GET http://example.test/ failed"):
+                client.request("GET", "http://example.test/")
+        self.assertTrue(tracked.closed)
+        self.assertIsNone(client._conn)
+
+    def test_real_http_request_socket_lifecycle(self) -> None:
+        accepted: list[object] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def get_request(self) -> tuple[object, object]:
+                request, address = super().get_request()
+                accepted.append(request)
+                return request, address
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = HttpConnection(environ={})
+        try:
+            response = client.request("GET", f"http://127.0.0.1:{server.server_port}/")
+            self.assertEqual(response.read(), b"ok")
+            self.assertEqual(len(accepted), 1)
+            connection = client._conn
+            self.assertIsNotNone(connection)
+            sock = connection.sock  # type: ignore[union-attr]
+            self.assertIsNotNone(sock)
+            self.assertFalse(sock._closed)
+
+            # Closing the HTTPConnection after a successful production-path request closes
+            # its actual socket; no mocked connection/request methods are involved.
+            client.close()
+            self.assertTrue(sock._closed)
+            self.assertIsNone(client._conn)
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_socket_closed_when_response_setup_fails(self) -> None:
+        class TrackedSocket:
+            closed = False
+
+            def settimeout(self, _timeout: float) -> None:
+                pass
+
+            def setsockopt(self, *_args: object) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        tracked = TrackedSocket()
+        conn = _ClosingHTTPConnection("example.test")
+        conn.sock = tracked  # type: ignore[assignment]
+        client = HttpConnection(environ={})
+        with patch.object(conn, "request", side_effect=OSError("request failed")), \
+             patch.object(client, "_open", return_value=conn):
+            with self.assertRaisesRegex(Exception, "GET http://example.test/ failed"):
+                client.request("GET", "http://example.test/")
+        self.assertTrue(tracked.closed)
+        self.assertIsNone(conn.sock)
+        self.assertIsNone(client._conn)  # type: ignore[attr-defined]
+
+    def test_successful_response_and_connection_close_socket_lifecycle(self) -> None:
+        class TrackedSocket:
+            closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class RawResponse:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = False
+            closed = False
+
+            def read(self, _amount: int = 65536) -> bytes:
+                return b"body"
+
+            def close(self) -> None:
+                self.closed = True
+
+        tracked = TrackedSocket()
+        raw = RawResponse()
+        response = Response(raw, "http://example.test/")  # type: ignore[arg-type]
+        conn = _ClosingHTTPConnection("example.test")
+        conn.sock = tracked  # type: ignore[assignment]
+
+        self.assertEqual(response.read(), b"body")
+        response.close()
+        self.assertTrue(raw.closed, "closing the response must close its raw response")
+        self.assertFalse(tracked.closed, "response close alone must not prematurely close keep-alive socket")
+
+        conn.close()
+        self.assertTrue(tracked.closed, "closing the connection must close its socket")
+        self.assertIsNone(conn.sock)
+
     def test_identity_encoding_is_forced(self) -> None:
         headers = build_headers({"Accept-Encoding": "gzip, br"})
         self.assertEqual(headers["Accept-Encoding"], "identity")

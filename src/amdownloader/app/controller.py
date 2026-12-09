@@ -113,6 +113,7 @@ class DownloadController:
         self._pending: list[str] = []
         self._views: dict[str, DownloadView] = {}
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._max_concurrent = self._settings.max_concurrent
         self._db: Database | None = None
@@ -128,23 +129,29 @@ class DownloadController:
 
     def start(self) -> None:
         """Start the controller thread (idempotent)."""
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self._run, name="amdl-controller", daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("controller is closed")
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._run, name="amdl-controller", daemon=True)
+            self._thread.start()
 
     def add(self, url: str, folder: str | None = None, filename: str | None = None,
             conns: int | None = None, referer: str | None = None) -> None:
         """Queue a new download.  Raises ``ValueError`` for an unusable URL."""
         cleaned = (url or "").strip()
         split_url(cleaned)  # pure validation; raises for non-http(s) or hostless URLs
-        self._commands.put(("add", {
-            "url": cleaned,
-            "folder": folder or self._settings.default_folder,
-            "filename": filename or None,
-            "conns": conns,
-            "referer": referer or None,
-        }))
+        with self._lifecycle_lock:
+            if self._closing or self._closed:
+                raise RuntimeError("controller is closing")
+            self._commands.put(("add", {
+                "url": cleaned,
+                "folder": folder or self._settings.default_folder,
+                "filename": filename or None,
+                "conns": conns,
+                "referer": referer or None,
+            }))
 
     def pause(self, download_id: str) -> None:
         self._commands.put(("pause", download_id))
@@ -180,11 +187,12 @@ class DownloadController:
 
     def close(self, timeout: float = SHUTDOWN_TIMEOUT) -> None:
         """Stop every engine, persist final states and close the database."""
-        if self._closed:
-            return
-        self._closed = True
-        self._closing = True
-        self._commands.put(("shutdown",))
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._closing = True
+            self._commands.put(("shutdown",))
         thread = self._thread
         if thread is None:
             return
@@ -205,7 +213,7 @@ class DownloadController:
         try:
             repo.recover()
             self._load_existing(repo)
-            while not self._closing:
+            while True:
                 try:
                     item = self._commands.get(timeout=_LISTEN_INTERVAL)
                 except queue.Empty:

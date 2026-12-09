@@ -173,6 +173,15 @@ class SettingsDialog:
         except tk.TclError:  # pragma: no cover - window already gone
             pass
         self.window.destroy()
+        # Destroy widgets before releasing their Tcl variables. The dialog object may
+        # outlive its Toplevel, so drop its references while the parent interpreter
+        # is still alive rather than leaving Variable.__del__ to run later.
+        for name in (
+            "_folder_var", "_conns_var", "_concurrent_var", "_clipboard_var",
+            "_auto_var", "_startup_var", "_tray_var", "_api_var", "_token_var",
+            "_theme_var", "_error_var",
+        ):
+            setattr(self, name, None)
 
 
 __all__ = ["SettingsDialog"]

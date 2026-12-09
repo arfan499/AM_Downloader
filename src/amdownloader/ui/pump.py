@@ -52,12 +52,9 @@ class EventPump:
 
     def stop(self) -> None:
         self._stopped = True
-        if self._after_id is not None:
-            try:
-                self.root.after_cancel(self._after_id)
-            except tk.TclError:  # pragma: no cover - window already destroyed
-                pass
-            self._after_id = None
+        callback_id, self._after_id = self._after_id, None
+        if callback_id is not None:
+            self.root.after_cancel(callback_id)
 
     def _tick(self) -> None:
         self._after_id = None

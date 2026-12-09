@@ -18,6 +18,7 @@ import http.client
 import os
 import socket
 import ssl
+import threading
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -33,6 +34,54 @@ DEFAULT_TIMEOUT = 30.0
 # Never forwarded when a redirect (or a worker request to a redirected target) crosses an
 # origin boundary: the credentials belong to the origin the user typed, not the new host.
 SENSITIVE_HEADERS = ("authorization", "cookie")
+
+
+class _ClosingHTTPConnection(http.client.HTTPConnection):
+    """Ensure a partially initialized socket is discarded when connect fails."""
+
+    def __init__(self, *args: object, abort_event: threading.Event | None = None, **kwargs: object) -> None:
+        self._abort_event = abort_event
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        try:
+            super().connect()
+            if self._abort_event is not None and self._abort_event.is_set():
+                raise OSError("connection aborted")
+        except BaseException:
+            # HTTPConnection.connect assigns the socket before setup completes. A failure
+            # in setsockopt/tunnelling can otherwise leave that socket attached to conn.
+            sock, self.sock = self.sock, None
+            if sock is not None:
+                try:
+                    sock.close()
+                except BaseException:
+                    # Cleanup must not replace the setup/connect exception.
+                    pass
+            raise
+
+
+class _ClosingHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS counterpart; also covers TLS wrapping and CONNECT setup failures."""
+
+    def __init__(self, *args: object, abort_event: threading.Event | None = None, **kwargs: object) -> None:
+        self._abort_event = abort_event
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        try:
+            super().connect()
+            if self._abort_event is not None and self._abort_event.is_set():
+                raise OSError("connection aborted")
+        except BaseException:
+            sock, self.sock = self.sock, None
+            if sock is not None:
+                try:
+                    sock.close()
+                except BaseException:
+                    # Cleanup must not replace the setup/connect exception.
+                    pass
+            raise
 
 
 def strip_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -220,6 +269,7 @@ class HttpConnection:
         self._conn: http.client.HTTPConnection | None = None
         self._origin: tuple[str, str, int] | None = None
         self._proxy: ProxyConfig | None = None
+        self._abort_event = threading.Event()
 
     # -- public ------------------------------------------------------------
 
@@ -231,6 +281,8 @@ class HttpConnection:
         URL in ``Response.url``.
         """
         merged_base = dict(headers or {})
+        if self._abort_event.is_set():
+            raise TransientError(f"{method} {url} failed: connection aborted")
         current = url
         previous_origin: tuple[str, str, int] | None = None
         drop_sensitive = False
@@ -246,6 +298,10 @@ class HttpConnection:
             conn, target = self._connection_for(parts, current)
             try:
                 conn.request(method, target, headers=hop_headers)
+                # abort() may have run while connect/request was still establishing the
+                # socket. In that case it could not shut down the not-yet-published socket.
+                if self._abort_event.is_set():
+                    raise OSError("connection aborted")
                 raw = conn.getresponse()
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
                 self.close()
@@ -269,11 +325,14 @@ class HttpConnection:
         raise PermanentError(f"too many redirects (> {MAX_REDIRECTS}) from {url}")  # pragma: no cover
 
     def abort(self) -> None:
-        """Hard-stop the connection: ``shutdown(SHUT_RDWR)`` then ``close``.
+        """Permanently invalidate this instance and hard-stop its current socket.
 
-        Closing a socket from another thread does not reliably unblock a thread blocked
-        in ``recv`` on Windows (SSL is worse), so shutdown first.
+        Shutdown is attempted without taking ownership away from the request thread; that
+        thread remains responsible for closing the response and connection.
         """
+        # Detach ownership before shutting down. HTTPConnection.close() also closes its
+        # stored HTTPResponse; doing that here races an active HTTPResponse.read().
+        self._abort_event.set()
         conn = self._conn
         sock = getattr(conn, "sock", None) if conn is not None else None
         if sock is not None:
@@ -281,7 +340,12 @@ class HttpConnection:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        self.close()
+            try:
+                sock.close()
+            except OSError:
+                pass
+        # Keep the connection attached; its owner closes it after read unwinds. A shutdown
+        # failure is not proof of cancellation; callers must retain worker references.
 
     def close(self) -> None:
         """Close the underlying socket (idempotent)."""
@@ -316,15 +380,19 @@ class HttpConnection:
     def _open(self, parts: UrlParts, proxy: ProxyConfig | None) -> http.client.HTTPConnection:
         if proxy is not None:
             if parts.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    proxy.host, proxy.port, timeout=self.timeout, context=self._ssl_context)
+                conn = _ClosingHTTPSConnection(
+                    proxy.host, proxy.port, timeout=self.timeout, context=self._ssl_context,
+                    abort_event=self._abort_event)
                 conn.set_tunnel(parts.host, parts.port, headers=proxy.authorization())
                 return conn
-            return http.client.HTTPConnection(proxy.host, proxy.port, timeout=self.timeout)
+            return _ClosingHTTPConnection(proxy.host, proxy.port, timeout=self.timeout,
+                                          abort_event=self._abort_event)
         if parts.scheme == "https":
-            return http.client.HTTPSConnection(
-                parts.host, parts.port, timeout=self.timeout, context=self._ssl_context)
-        return http.client.HTTPConnection(parts.host, parts.port, timeout=self.timeout)
+            return _ClosingHTTPSConnection(
+                parts.host, parts.port, timeout=self.timeout, context=self._ssl_context,
+                abort_event=self._abort_event)
+        return _ClosingHTTPConnection(parts.host, parts.port, timeout=self.timeout,
+                                      abort_event=self._abort_event)
 
     @staticmethod
     def _request_target(parts: UrlParts, proxy: ProxyConfig | None) -> str:

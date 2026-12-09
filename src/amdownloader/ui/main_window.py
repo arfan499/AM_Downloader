@@ -8,6 +8,7 @@ the controller's in-memory snapshot and consumes events on the Tk thread.
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import time
 import tkinter as tk
@@ -46,6 +47,44 @@ MIN_WIDTH = 900
 MIN_HEIGHT = 560
 BASE_WIDTH = 1024
 BASE_HEIGHT = 640
+#: Sidebar categories in display order, each with the model states it covers (empty = all).
+CATEGORY_STATES: dict[str, tuple[str, ...]] = {
+    "all": (),
+    "active": ("active",),
+    "queued": ("queued",),
+    "paused": ("paused",),
+    "completed": ("complete",),
+    "failed": ("failed", "canceled"),
+}
+CATEGORY_TEXT_KEYS: dict[str, str] = {
+    "all": "category_all",
+    "active": "category_active",
+    "queued": "category_queued",
+    "paused": "category_paused",
+    "completed": "category_completed",
+    "failed": "category_failed",
+}
+SIDEBAR_WIDTH = 110
+
+
+class _ApiAddCallback:
+    """API-thread adapter that retains only the controller and default folder state."""
+
+    def __init__(self, controller: DownloadController, default_folder: str) -> None:
+        self._controller = controller
+        self._lock = threading.Lock()
+        self._default_folder = default_folder
+
+    def set_default_folder(self, folder: str) -> None:
+        with self._lock:
+            self._default_folder = folder
+
+    def __call__(self, url: str, filename: str | None, folder: str | None,
+                 referer: str | None = None) -> None:
+        with self._lock:
+            default_folder = self._default_folder
+        self._controller.add(url, folder=folder or default_folder,
+                             filename=filename, referer=referer)
 
 
 class MainWindow:
@@ -58,13 +97,18 @@ class MainWindow:
         self.settings = settings
         self._live: dict[str, Progress] = {}
         self._views: dict[str, DownloadView] = {}
+        self._category_filter = "all"
         self._closed = False
         self._refresh_id: str | None = None
         self._message = ""
         self._message_until = 0.0
         self._clipboard_seen = ""
         self._clipboard_busy = False
+        self._clipboard_after_id: str | None = None
         self._api: LocalApi | None = None
+        self._api_callback = _ApiAddCallback(controller, settings.default_folder)
+        self._update_results: queue.SimpleQueue[object] = queue.SimpleQueue()
+        self._update_poll_id: str | None = None
 
         self.root.title(TEXT["app_title"])
         self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
@@ -99,7 +143,9 @@ class MainWindow:
 
     def _build(self) -> None:
         self.root.rowconfigure(1, weight=1)
-        self.root.columnconfigure(0, weight=1)
+        self.root.columnconfigure(0, weight=0)
+        self.root.columnconfigure(1, weight=1)
+        self._build_sidebar()
         self._build_toolbar()
         self._build_table()
         self._build_details()
@@ -107,9 +153,25 @@ class MainWindow:
         self._configure_tags()
         self._update_buttons()
 
+    def _build_sidebar(self) -> None:
+        """Narrow category pane; it only filters the table and never commands the controller."""
+        frame = ttk.LabelFrame(self.root, text=TEXT["sidebar_title"], padding=(6, 4))
+        frame.grid(row=0, column=0, rowspan=4, sticky="ns", padx=(8, 0), pady=6)
+        self.category_tree = ttk.Treeview(frame, columns=(), show="tree",
+                                          selectmode="browse")
+        self.category_tree.column("#0", width=self.theme.px(SIDEBAR_WIDTH),
+                                  minwidth=self.theme.px(SIDEBAR_WIDTH // 2), stretch=False)
+        self.category_tree.grid(row=0, column=0, sticky="ns")
+        for key, text_key in CATEGORY_TEXT_KEYS.items():
+            self.category_tree.insert(
+                "", "end", iid=key,
+                text=TEXT["category_count"].format(label=TEXT[text_key], count=0))
+        self.category_tree.selection_set(self._category_filter)
+        self.category_tree.bind("<<TreeviewSelect>>", self._on_category_select)
+
     def _build_toolbar(self) -> None:
         bar = ttk.Frame(self.root, style="Toolbar.TFrame", padding=(8, 6))
-        bar.grid(row=0, column=0, sticky="ew")
+        bar.grid(row=0, column=1, sticky="ew")
         specs = (
             ("toolbar_add", self._on_add),
             ("toolbar_pause", self._on_pause),
@@ -128,12 +190,13 @@ class MainWindow:
 
     def _build_table(self) -> None:
         frame = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        frame.grid(row=1, column=0, sticky="nsew")
+        frame.grid(row=1, column=1, sticky="nsew")
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
 
         columns = tuple(column[0] for column in COLUMNS)
-        self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings",
+                                 selectmode="extended")
         for name, heading_key, width, stretch in COLUMNS:
             self.tree.heading(name, text=TEXT[heading_key], anchor="w")
             self.tree.column(name, width=self.theme.px(width), minwidth=self.theme.px(width // 2),
@@ -149,11 +212,12 @@ class MainWindow:
         xscroll.grid(row=1, column=0, sticky="ew")
 
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Control-a>", self._on_select_all)
         self.tree.bind("<Double-1>", self._on_double_click)
 
     def _build_details(self) -> None:
         frame = ttk.LabelFrame(self.root, text=TEXT["details_title"], padding=(10, 6))
-        frame.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 6))
+        frame.grid(row=2, column=1, sticky="ew", padx=8, pady=(0, 6))
         for column in (1, 3):
             frame.columnconfigure(column, weight=1)
 
@@ -197,7 +261,7 @@ class MainWindow:
         self._status_var = tk.StringVar(master=self.root, value=TEXT["status_empty"])
         label = ttk.Label(self.root, textvariable=self._status_var, style="Status.TLabel",
                           anchor="w")
-        label.grid(row=3, column=0, sticky="ew")
+        label.grid(row=3, column=1, sticky="ew")
 
     def _configure_tags(self) -> None:
         for state, colour in tag_colors(self.settings.theme).items():
@@ -206,6 +270,8 @@ class MainWindow:
     # -- controller events (Tk thread) -------------------------------------
 
     def handle_event(self, event: Event) -> None:
+        if self._closed:
+            return
         if isinstance(event, Progress):
             self._live[event.download_id] = event
             self._update_row(event.download_id)
@@ -262,25 +328,64 @@ class MainWindow:
         )
 
     def _sync_rows(self) -> None:
-        """Reconcile the Treeview with the controller snapshot (structure + values)."""
+        """Reconcile the Treeview with the controller snapshot (structure + values).
+
+        One ``controller.list()`` per refresh feeds the rows, the sidebar counts and the
+        filter, so the numbers and the table can never disagree.
+        """
+        if self._closed:
+            return
         views = self.controller.list()
         self._views = {view.id: view for view in views}
-        seen: set[str] = set()
-        for view in views:
-            seen.add(view.id)
+        self._update_category_counts(views)
+        self._reconcile_rows()
+        self._update_buttons()
+        self._update_details()
+
+    def _reconcile_rows(self) -> None:
+        """Show exactly the rows that match the active category, in controller order."""
+        visible = [view for view in self._views.values()
+                   if self._matches_category(view.state)]
+        visible_ids = {view.id for view in visible}
+        for view in visible:
             values = self._row_values(view)
             if self.tree.exists(view.id):
                 self.tree.item(view.id, values=values, tags=(view.state,))
             else:
                 self.tree.insert("", "end", iid=view.id, values=values, tags=(view.state,))
         for iid in tuple(self.tree.get_children()):
-            if iid not in seen:
+            if iid not in visible_ids:
                 self.tree.delete(iid)
-                self._live.pop(iid, None)
+        desired = tuple(view.id for view in visible)
+        if tuple(self.tree.get_children()) != desired:
+            for index, iid in enumerate(desired):
+                self.tree.move(iid, "", index)
+        # A filtered-out row is still a live download: only a row that left the controller
+        # snapshot entirely may drop its progress sample.
         for iid in list(self._live):
-            if iid not in seen:
+            if iid not in self._views:
                 self._live.pop(iid, None)
+
+    def _update_category_counts(self, views: list[DownloadView]) -> None:
+        for key, text_key in CATEGORY_TEXT_KEYS.items():
+            count = sum(1 for view in views if self._matches_category(view.state, key))
+            self.category_tree.item(
+                key, text=TEXT["category_count"].format(label=TEXT[text_key], count=count))
+
+    def _matches_category(self, state: str, category: str | None = None) -> bool:
+        states = CATEGORY_STATES[category or self._category_filter]
+        return not states or state in states
+
+    def _on_category_select(self, _event: object = None) -> None:
+        if self._closed:
+            return
+        selection = self.category_tree.selection()
+        if not selection or selection[0] not in CATEGORY_STATES:
+            return
+        self._category_filter = selection[0]
+        self._reconcile_rows()
         self._update_buttons()
+        self._update_details()
 
     def _update_row(self, download_id: str) -> None:
         view = self._views.get(download_id)
@@ -294,23 +399,43 @@ class MainWindow:
         selection = self.tree.selection()
         return selection[0] if selection else None
 
+    def _selected_ids(self) -> list[str]:
+        """Selected iids in tree (top-to-bottom) order."""
+        selection = set(self.tree.selection())
+        return [iid for iid in self.tree.get_children() if iid in selection]
+
     def _on_select(self, _event: object = None) -> None:
+        if self._closed:
+            return
         self._update_buttons()
         self._update_details()
 
+    def _on_select_all(self, _event: object = None) -> str:
+        """Ctrl+A: select every row currently visible, not the hidden ones."""
+        if not self._closed:
+            self.tree.selection_set(self.tree.get_children())
+        return "break"
+
     def _update_buttons(self) -> None:
-        download_id = self._selected_id()
-        view = self._views.get(download_id) if download_id else None
-        state = view.state if view is not None else None
-        self.buttons["toolbar_pause"].state(
-            ["!disabled"] if state in ("active", "queued") else ["disabled"])
-        self.buttons["toolbar_resume"].state(
-            ["!disabled"] if state in ("paused", "failed", "canceled") else ["disabled"])
-        self.buttons["toolbar_remove"].state(
-            ["!disabled"] if view is not None else ["disabled"])
+        if self._closed:
+            return
+        selected = [self._views[iid] for iid in self._selected_ids()
+                    if iid in self._views]
+        can_pause = any(view.state in ("active", "queued") for view in selected)
+        can_resume = any(view.state in ("paused", "failed", "canceled")
+                         for view in selected)
+        self.buttons["toolbar_pause"].state(["!disabled"] if can_pause else ["disabled"])
+        self.buttons["toolbar_resume"].state(["!disabled"] if can_resume else ["disabled"])
+        self.buttons["toolbar_remove"].state(["!disabled"] if selected else ["disabled"])
 
     def _update_details(self) -> None:
-        download_id = self._selected_id()
+        if self._closed:
+            return
+        selected = self._selected_ids()
+        if len(selected) > 1:
+            self._show_multi_details(selected)
+            return
+        download_id = selected[0] if selected else None
         view = self._views.get(download_id) if download_id else None
         if view is None:
             self._detail_hint.configure(text=TEXT["details_none"])
@@ -340,6 +465,27 @@ class MainWindow:
             downloaded, total)
         self._progress_var.set(percent)
 
+    def _show_multi_details(self, selected: list[str]) -> None:
+        """Aggregate hint for a batch selection; the single-row fields go blank."""
+        views = [self._views[iid] for iid in selected if iid in self._views]
+        known_sizes = [view.size for view in views if view.size is not None]
+        total: int | None = sum(known_sizes) if known_sizes else None
+        speed = 0.0
+        for view in views:
+            if view.state != "active":
+                # A paused or failed row keeps its last sample; summing it would report
+                # a speed the status bar (active rows only) never shows.
+                continue
+            live = self._live.get(view.id)
+            if live is not None:
+                speed += max(0.0, live.speed)
+        self._detail_hint.configure(text=TEXT["details_multi"].format(
+            count=len(views), size=presenters.format_size(total),
+            speed=presenters.format_speed(speed)))
+        for variable in self._detail_vars.values():
+            variable.set(TEXT["not_available"])
+        self._progress_var.set(0.0)
+
     # -- status bar --------------------------------------------------------
 
     def _show_message(self, message: str) -> None:
@@ -347,6 +493,8 @@ class MainWindow:
         self._message_until = time.monotonic() + MESSAGE_SECONDS
 
     def _update_status(self) -> None:
+        if self._closed:
+            return
         if self._message and time.monotonic() < self._message_until:
             self._status_var.set(self._message)
             return
@@ -374,32 +522,32 @@ class MainWindow:
         self._refresh_id = None
         if self._closed:
             return
-        self._follow_system_theme()
-        self._check_clipboard()
-        self._sync_rows()
-        self._update_details()
-        self._update_status()
-        self._schedule_refresh()
+        try:
+            self._follow_system_theme()
+            self._check_clipboard()
+            self._sync_rows()
+            self._update_details()
+            self._update_status()
+        finally:
+            # Re-arm even if a refresh raised, so one bad tick never freezes the table.
+            self._schedule_refresh()
 
     def _start_local_api(self) -> None:
         """Serve the browser extension on 127.0.0.1 when the user has it enabled."""
         self.settings = ensure_api_token(self.settings)
         if not self.settings.browser_api:
             return
-        self._api = LocalApi(self.settings.api_token, on_add=self._api_add,
+        self._api_callback.set_default_folder(self.settings.default_folder)
+        self._api = LocalApi(self.settings.api_token, on_add=self._api_callback,
                              port=self.settings.api_port)
         if not self._api.start():
             self._show_message(TEXT["api_port_busy"].format(port=self.settings.api_port))
             self._api = None
 
-    def _api_add(self, url: str, filename: str | None, folder: str | None,
-                 referer: str | None = None) -> None:
-        """Called from the API thread; the controller queues it, Tk is never touched."""
-        self.controller.add(url, folder=folder or self.settings.default_folder,
-                            filename=filename, referer=referer)
-
     def _check_updates_on_start(self) -> None:
         """One quiet check at launch; never blocks the window and never nags twice."""
+        results = self._update_results
+
         def worker() -> None:
             try:
                 from amdownloader.app import update as update_mod
@@ -408,14 +556,26 @@ class MainWindow:
             except Exception:  # pragma: no cover - offline is normal
                 return
             if release and release.is_newer:
-                try:
-                    self.root.after(0, lambda: self._show_message(
-                        TEXT["update_available"].format(version=release.version)
-                        + "  " + TEXT["toolbar_update"]))
-                except tk.TclError:  # pragma: no cover - window already gone
-                    pass
+                results.put(release)
 
         threading.Thread(target=worker, name="amdl-update-startup", daemon=True).start()
+        self._schedule_update_poll()
+
+    def _schedule_update_poll(self) -> None:
+        if not self._closed:
+            self._update_poll_id = self.root.after(100, self._poll_update_result)
+
+    def _poll_update_result(self) -> None:
+        self._update_poll_id = None
+        if self._closed:
+            return
+        try:
+            release = self._update_results.get_nowait()
+        except queue.Empty:
+            self._schedule_update_poll()
+            return
+        self._show_message(TEXT["update_available"].format(version=release.version)
+                           + "  " + TEXT["toolbar_update"])
 
     def _follow_system_theme(self) -> None:
         """Re-theme while the theme is "auto" and Windows switches light/dark."""
@@ -449,9 +609,13 @@ class MainWindow:
             return
         self._clipboard_seen = url
         self._clipboard_busy = True
-        self.root.after(10, lambda: self._offer_clipboard(url))
+        self._clipboard_after_id = self.root.after(
+            10, lambda: self._offer_clipboard(url))
 
     def _offer_clipboard(self, url: str) -> None:
+        self._clipboard_after_id = None
+        if self._closed:
+            return
         try:
             self._on_add(initial_url=url)
         finally:
@@ -463,6 +627,8 @@ class MainWindow:
         dialog = AddDialog(self.root, default_folder=self.settings.default_folder,
                            max_conns=self.settings.max_conns, initial_url=initial_url)
         self.root.wait_window(dialog.window)
+        if self._closed:
+            return
         if dialog.result is None:
             return
         try:
@@ -472,27 +638,51 @@ class MainWindow:
                                  TEXT["add_rejected"].format(message=exc), parent=self.root)
 
     def _on_pause(self) -> None:
-        download_id = self._selected_id()
-        if download_id:
-            self.controller.pause(download_id)
+        self._apply_to_selection("pause", ("active", "queued"), "toolbar_pause")
 
     def _on_resume(self) -> None:
-        download_id = self._selected_id()
-        if download_id:
-            self.controller.resume(download_id)
+        self._apply_to_selection("resume", ("paused", "failed", "canceled"),
+                                 "toolbar_resume")
 
     def _on_remove(self) -> None:
-        download_id = self._selected_id()
-        if download_id:
-            self.controller.remove(download_id)
+        selected = self._selected_ids()
+        if len(selected) > 1:
+            if not messagebox.askyesno(
+                    TEXT["error_title"],
+                    TEXT["remove_batch_confirm"].format(count=len(selected)),
+                    parent=self.root):
+                return
+        self._apply_to_selection("remove", None, "toolbar_remove")
+
+    def _apply_to_selection(self, command: str, states: tuple[str, ...] | None,
+                            action_key: str) -> None:
+        """Send one controller command per selected row; one rejection never aborts the rest.
+
+        The controller API is per-id, so a batch is a plain loop on the Tk thread: every call
+        only enqueues, which cannot block.  Rows whose state does not accept the command are
+        skipped rather than queued as a no-op.
+        """
+        for download_id in self._selected_ids():
+            view = self._views.get(download_id)
+            if view is None or (states is not None and view.state not in states):
+                continue
+            try:
+                getattr(self.controller, command)(download_id)
+            except Exception as exc:  # surfaced, then the remaining ids still run
+                self._show_message(TEXT["batch_rejected"].format(
+                    action=TEXT[action_key], message=exc))
 
     def _on_update(self) -> None:
         dialog = UpdateDialog(self.root, on_install=self.close)
         self.root.wait_window(dialog.window)
+        if self._closed:
+            return
 
     def _on_about(self) -> None:
         dialog = AboutDialog(self.root)
         self.root.wait_window(dialog.window)
+        if self._closed:
+            return
 
     def _on_close_request(self) -> None:
         """The window's X button.
@@ -509,6 +699,8 @@ class MainWindow:
     def _on_settings(self) -> None:
         dialog = SettingsDialog(self.root, self.settings)
         self.root.wait_window(dialog.window)
+        if self._closed:
+            return
         if dialog.result is None:
             return
         try:
@@ -519,6 +711,7 @@ class MainWindow:
                                  parent=self.root)
             return
         self.settings = dialog.result
+        self._api_callback.set_default_folder(self.settings.default_folder)
         self.theme = apply_theme(self.root, self.settings.theme)
         self._configure_tags()
         self.controller.apply_settings(self.settings)
@@ -539,7 +732,10 @@ class MainWindow:
         self._sync_rows()
 
     def _on_double_click(self, event: tk.Event) -> None:
-        download_id = self._selected_id()
+        # Use the row under the cursor, not selection()[0] (selection order): under a
+        # multi-selection those can differ and open the neighbour's folder.
+        row = self.tree.identify_row(event.y)
+        download_id = row if row else self._selected_id()
         if download_id is None:
             return
         view = self._views.get(download_id)
@@ -555,28 +751,78 @@ class MainWindow:
 
     # -- shutdown ----------------------------------------------------------
 
+    def _drain_root_timers(self, first_error: Exception | None) -> Exception | None:
+        """Cancel root-owned Tcl timers, retrying snapshots to a bounded fixed point."""
+        for _ in range(10):
+            try:
+                pending_ids = self.root.tk.splitlist(self.root.tk.call("after", "info"))
+            except tk.TclError:
+                return first_error
+            if not pending_ids:
+                return first_error
+            for callback_id in pending_ids:
+                try:
+                    self.root.after_cancel(callback_id)
+                except tk.TclError:
+                    # The timer may have fired since the snapshot; resnapshot below.
+                    continue
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        return first_error
+
     def close(self) -> None:
         """Stop the pump, close the controller (bounded join) and destroy the window."""
         if self._closed:
             return
         self._closed = True
-        self.pump.stop()
+        first_error: Exception | None = None
+
+        def attempt(action) -> None:
+            nonlocal first_error
+            try:
+                action()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+
+        attempt(self.pump.stop)
+        # stop() can fail before Tcl removes its timer; retry through the root, while
+        # EventPump's stopped guard makes any callback that survives inert.
+        pump_callback_id = self.pump._after_id
+        self.pump._after_id = None
+        if pump_callback_id is not None:
+            attempt(lambda: self.root.after_cancel(pump_callback_id))
         if self._api is not None:
-            self._api.stop()
-            self._api = None
-        if self._refresh_id is not None:
-            try:
-                self.root.after_cancel(self._refresh_id)
-            except tk.TclError:  # pragma: no cover - window already gone
-                pass
-            self._refresh_id = None
+            api, self._api = self._api, None
+            attempt(api.stop)
+        for attr in ("_refresh_id", "_update_poll_id", "_clipboard_after_id"):
+            callback_id = getattr(self, attr)
+            setattr(self, attr, None)
+            if callback_id is not None:
+                attempt(lambda callback_id=callback_id: self.root.after_cancel(callback_id))
+        # Dialogs and other root-owned UI code may schedule timers we do not track. Tcl
+        # keeps those scripts alive after their widgets are gone, so drain the interpreter
+        # before destroy removes the registered Python commands.
+        first_error = self._drain_root_timers(first_error)
+        # Drop Tcl-backed variables on the Tk thread before a potentially blocking
+        # controller shutdown can leave their final references to a worker thread.
+        self._detail_vars.clear()
+        self._progress_var = None
+        self._status_var = None
+        attempt(lambda: self.controller.close(timeout=5.0))
+        # Controller shutdown may trigger Tcl callbacks/cleanup; drain at the final
+        # destruction boundary as well, after every other cleanup action.
+        first_error = self._drain_root_timers(first_error)
         try:
-            self.controller.close(timeout=5.0)
-        finally:
-            try:
-                self.root.destroy()
-            except tk.TclError:  # pragma: no cover - already destroyed
-                pass
+            self.root.destroy()
+        except tk.TclError:  # pragma: no cover - already destroyed
+            pass
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
 __all__ = ["MainWindow"]

@@ -26,6 +26,8 @@ downloads/
 .amdownloader/
 state.db
 state.db-journal
+# Diagnostic capture of GUI stderr; must never be committed by accident.
+gui-stderr.txt
 
 # Test fixtures are part of the repo
 !tests/fixtures/testcert.pem

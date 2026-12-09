@@ -26,6 +26,14 @@ MAX_ATTEMPTS = 5
 BASE_DELAY = 0.5
 MAX_DELAY = 30.0
 
+# Safety valve against livelock.  A connection that dies mid-body after advancing the task
+# is retried with a fresh budget (the bytes are real progress, not a stuck range).  A
+# pathological server that advances the task by a single byte per connection would then
+# never exhaust ``MAX_ATTEMPTS``, so cap the total reconnects for one task.  A slow link
+# that keeps making progress needs only a handful of reconnects per stalled segment, so a
+# few hundred is generous while still bounding a one-byte-per-connection drip.
+MAX_TASK_RECONNECTS = 200
+
 TRANSIENT = "transient"
 PERMANENT = "permanent"
 RATE_LIMITED = "rate_limited"
@@ -120,6 +128,7 @@ __all__ = [
     "BASE_DELAY",
     "MAX_ATTEMPTS",
     "MAX_DELAY",
+    "MAX_TASK_RECONNECTS",
     "PERMANENT",
     "RATE_LIMITED",
     "TRANSIENT",

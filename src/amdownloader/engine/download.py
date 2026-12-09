@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -26,6 +28,7 @@ from typing import Protocol
 
 from amdownloader.engine.autotune import GROWTH_GAIN, STARTING_CONNS, choose_workers
 from amdownloader.engine.errors import (
+    EngineStuckError,
     PermanentError,
     RangeIgnored,
     ResourceChanged,
@@ -134,7 +137,12 @@ class DownloadEngine:
         self.progress_callback = progress_callback
         self.stop_event = stop_event or threading.Event()
         self._workers: list[ConnectionWorker] = []
+        # If shutdown joins fail, the live daemon worker may still hold a writer.
+        # Keep its PartFile alive on this engine; never close/unlink it from run().
+        self._stuck_parts: list[PartFile] = []
         self._workers_lock = threading.Lock()
+        self._active_connections: set[HttpConnection] = set()
+        self._connections_lock = threading.Lock()
         self.restarts = 0
         self._extra_fetched = 0
         self._dial_downs_seen = 0
@@ -151,7 +159,22 @@ class DownloadEngine:
 
     def run(self) -> DownloadResult:
         self._started = time.monotonic()
-        plan = self.plan or self._probe()
+        try:
+            plan = self.plan or self._probe()
+        except TransientError:
+            if not self.stop_event.is_set():
+                raise
+            return DownloadResult(
+                path=os.fspath(self.config.dest), size=0, sha256="", fetched_bytes=0,
+                elapsed=time.monotonic() - self._started, complete=False,
+                dial_downs=self._dial_downs(), retries=self._retries(),
+                restarts=self.restarts, error="stopped")
+        if self.stop_event.is_set():
+            return DownloadResult(
+                path=os.fspath(self.config.dest), size=0, sha256="", fetched_bytes=0,
+                elapsed=time.monotonic() - self._started, complete=False,
+                dial_downs=self._dial_downs(), retries=self._retries(),
+                restarts=self.restarts, error="stopped")
         self.plan = plan
         tasks = self._starting_tasks(plan)
         part = PartFile(self._part_path(), plan.size,
@@ -197,7 +220,13 @@ class DownloadEngine:
                     part.close()
                     raise PermanentError(
                         f"resource kept changing after {self.restarts} restarts: {exc}") from exc
-                plan = self._restart_plan(part)
+                try:
+                    plan = self._restart_plan(part)
+                except TransientError:
+                    if self.stop_event.is_set():
+                        part.close()
+                        return self._stopped_result(plan)
+                    raise
                 tasks = initial_tasks(plan.size or 0, self._connections(plan))
                 single_stream = not plan.ranges_ok or plan.size is None
                 part = self._fresh_part(plan)
@@ -206,7 +235,13 @@ class DownloadEngine:
                 if self.restarts > self.config.max_restarts:
                     part.close()
                     raise PermanentError(f"server kept ignoring Range: {exc}") from exc
-                plan = replace(self._probe(), ranges_ok=False)
+                try:
+                    plan = replace(self._probe(), ranges_ok=False)
+                except TransientError:
+                    if self.stop_event.is_set():
+                        part.close()
+                        return self._stopped_result(plan)
+                    raise
                 single_stream = True
                 tasks = initial_tasks(plan.size or 0, 1)
                 self._discard_part(part)
@@ -218,10 +253,29 @@ class DownloadEngine:
                     raise PermanentError(
                         f"server response failed validation twice: {exc}") from exc
                 self.restarts += 1
-                plan = self._restart_plan(part)
+                try:
+                    plan = self._restart_plan(part)
+                except TransientError:
+                    if self.stop_event.is_set():
+                        part.close()
+                        return self._stopped_result(plan)
+                    raise
                 tasks = initial_tasks(plan.size or 0, self._connections(plan))
                 single_stream = not plan.ranges_ok or plan.size is None
                 part = self._fresh_part(plan)
+            except TransientError:
+                if not self.stop_event.is_set():
+                    part.close()
+                    raise
+                part.close()
+                return DownloadResult(
+                    path=os.fspath(self.config.dest), size=plan.size or 0, sha256="",
+                    fetched_bytes=self._fetched_bytes(), elapsed=time.monotonic() - self._started,
+                    complete=False, dial_downs=self._dial_downs(), retries=self._retries(),
+                    restarts=self.restarts, error="stopped")
+            except EngineStuckError:
+                self._stuck_parts.append(part)
+                raise
             except BaseException:
                 part.close()
                 raise
@@ -231,7 +285,22 @@ class DownloadEngine:
     def _probe(self) -> DownloadPlan:
         return probe(self.config.url, headers=self.config.headers, auth=self.config.auth,
                      timeout=self.config.timeout,
-                     user_agent=self.config.user_agent)
+                     user_agent=self.config.user_agent, stop_event=self.stop_event,
+                     register_connection=self._register_connection,
+                     unregister_connection=self._unregister_connection)
+
+    def _register_connection(self, connection: HttpConnection) -> bool:
+        with self._connections_lock:
+            accepted = not self.stop_event.is_set()
+            if accepted:
+                self._active_connections.add(connection)
+        if not accepted:
+            connection.abort()
+        return accepted
+
+    def _unregister_connection(self, connection: HttpConnection) -> None:
+        with self._connections_lock:
+            self._active_connections.discard(connection)
 
     def _starting_tasks(self, plan: DownloadPlan) -> list[SegmentTask]:
         if plan.size is None or plan.size == 0:
@@ -264,6 +333,13 @@ class DownloadEngine:
     def _fresh_part(self, plan: DownloadPlan) -> PartFile:
         return PartFile(self._part_path(), plan.size,
                         flush_interval=self.config.flush_interval)
+
+    def _stopped_result(self, plan: DownloadPlan) -> DownloadResult:
+        return DownloadResult(
+            path=os.fspath(self.config.dest), size=plan.size or 0, sha256="",
+            fetched_bytes=self._fetched_bytes(), elapsed=time.monotonic() - self._started,
+            complete=False, dial_downs=self._dial_downs(), retries=self._retries(),
+            restarts=self.restarts, error="stopped")
 
     def _restart_plan(self, part: PartFile) -> DownloadPlan:
         self._discard_part(part)
@@ -327,6 +403,8 @@ class DownloadEngine:
                 single_stream=single_stream,
                 retry_base=self.config.retry_base,
                 retry_cap=self.config.retry_cap,
+                register_connection=self._register_connection,
+                unregister_connection=self._unregister_connection,
             )
 
         workers: list[ConnectionWorker] = [make_worker(index)
@@ -417,6 +495,11 @@ class DownloadEngine:
                 self._abort_workers()
                 for thread in stuck:
                     thread.join(timeout=5.0)
+            stuck = [thread for thread in threads if thread.is_alive()]
+            if stuck:
+                # A surviving worker may still write through the shared PartFile.
+                # The run() owner retains it on EngineStuckError instead of closing it.
+                raise EngineStuckError(_worker_diagnostics(stuck))
             # Bank the counters before dropping the workers: the result is built after this
             # block, and reading the (now empty) worker list reported fetched_bytes = 0.
             self._extra_fetched += sum(worker.stats.bytes_fetched for worker in workers)
@@ -451,7 +534,10 @@ class DownloadEngine:
                 writer.reposition(0)
                 fetched = 0
                 try:
-                    with HttpConnection(timeout=self.config.timeout) as connection:
+                    connection = HttpConnection(timeout=self.config.timeout)
+                    if not self._register_connection(connection):
+                        return False, fetched
+                    try:
                         response = connection.request("GET", plan.final_url,
                                                       headers=request_headers,
                                                       auth=request_auth)
@@ -463,7 +549,12 @@ class DownloadEngine:
                             while True:
                                 if self.stop_event.is_set():
                                     return False, fetched
-                                data = response.read(64 * 1024)
+                                try:
+                                    data = response.read(64 * 1024)
+                                except OSError:
+                                    if self.stop_event.is_set():
+                                        return False, fetched
+                                    raise
                                 if not data:
                                     break
                                 writer.write(pos, data)
@@ -480,6 +571,11 @@ class DownloadEngine:
                             return True, fetched
                         finally:
                             response.close()
+                    finally:
+                        try:
+                            connection.close()
+                        finally:
+                            self._unregister_connection(connection)
                 except TransientError:
                     attempt += 1
                     if attempt >= 5:
@@ -525,8 +621,18 @@ class DownloadEngine:
             return list(self._workers)
 
     def _abort_workers(self) -> None:
+        with self._connections_lock:
+            connections = list(self._active_connections)
+        for connection in connections:
+            try:
+                connection.abort()
+            except BaseException:
+                pass
         for worker in self._workers_snapshot():
-            worker.abort()
+            try:
+                worker.abort()
+            except BaseException:
+                pass
 
     def _fetched_bytes(self) -> int:
         return self._extra_fetched + sum(worker.stats.bytes_fetched
@@ -545,6 +651,18 @@ def sha256_file(path: str | os.PathLike[str]) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _worker_diagnostics(threads: Sequence[threading.Thread]) -> str:
+    """Describe surviving workers without including request data or URLs."""
+    frames = sys._current_frames()
+    details: list[str] = []
+    for thread in threads:
+        frame = frames.get(thread.ident) if thread.ident is not None else None
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else "<no frame>"
+        # Bound exception/log output while retaining the useful top of the stack.
+        details.append(f"{thread.name} (ident={thread.ident}, alive={thread.is_alive()}):\n{stack[-6000:]}")
+    return f"{len(threads)} worker thread(s) survived shutdown joins; " + "\n".join(details)
 
 
 __all__ = [

@@ -9,7 +9,7 @@ engine must use a single stream.  Probe bodies are never downloaded.
 from __future__ import annotations
 
 import re
-import time
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
@@ -162,7 +162,9 @@ def _probe_get(connection: HttpConnection, url: str,
 def probe(url: str, headers: Mapping[str, str] | None = None,
           auth: tuple[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT,
           user_agent: str | None = None,
-          environ: Mapping[str, str] | None = None) -> DownloadPlan:
+          environ: Mapping[str, str] | None = None,
+          stop_event: threading.Event | None = None,
+          register_connection=None, unregister_connection=None) -> DownloadPlan:
     """Probe *url* and return a :class:`DownloadPlan`.
 
     A ``HEAD`` supplies metadata, then a ``GET`` with ``Range: bytes=0-0`` *always*
@@ -172,11 +174,19 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
     Raises :class:`AuthError`, :class:`PermanentError`, :class:`TransientError` or
     :class:`RateLimited` for non-success responses.
     """
+    stop_event = stop_event or threading.Event()
     connection = HttpConnection(timeout=timeout, environ=environ)
+    registered = False
     try:
+        if register_connection is not None:
+            if not register_connection(connection):
+                raise TransientError("download stopped")
+            registered = True
         head_plan: DownloadPlan | None = None
         attempt = 0
         while True:
+            if stop_event.is_set():
+                raise TransientError("download stopped")
             attempt += 1
             try:
                 head_plan = _probe_head(connection, url, headers, auth)
@@ -189,9 +199,12 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
                 connection.close()
                 delay = compute_delay(attempt - 1, exc.retry_after, cap=PROBE_RETRY_CAP)
                 if delay > 0:
-                    time.sleep(delay)
+                    if stop_event.wait(delay):
+                        raise TransientError("download stopped")
         attempt = 0
         while True:
+            if stop_event.is_set():
+                raise TransientError("download stopped")
             attempt += 1
             try:
                 get_plan = _probe_get(connection, url, headers, auth)
@@ -202,9 +215,14 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
                 connection.close()
                 delay = compute_delay(attempt - 1, exc.retry_after, cap=PROBE_RETRY_CAP)
                 if delay > 0:
-                    time.sleep(delay)
+                    if stop_event.wait(delay):
+                        raise TransientError("download stopped")
     finally:
-        connection.close()
+        try:
+            connection.close()
+        finally:
+            if registered and unregister_connection is not None:
+                unregister_connection(connection)
     if head_plan is not None and get_plan.size is None:
         get_plan = DownloadPlan(
             size=head_plan.size,

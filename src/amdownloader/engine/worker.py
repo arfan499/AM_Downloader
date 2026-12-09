@@ -36,6 +36,7 @@ from amdownloader.engine.ratelimit import TokenBucket
 from amdownloader.engine.retry import (
     BASE_DELAY,
     MAX_DELAY,
+    MAX_TASK_RECONNECTS,
     can_retry,
     compute_delay,
     parse_retry_after,
@@ -84,7 +85,8 @@ class ConnectionWorker:
                  retry_base: float = BASE_DELAY,
                  retry_cap: float = MAX_DELAY,
                  rng: random.Random | None = None,
-                 environ: Mapping[str, str] | None = None) -> None:
+                 environ: Mapping[str, str] | None = None,
+                 register_connection=None, unregister_connection=None) -> None:
         self.worker_id = worker_id
         self.url = url
         self.scheduler = scheduler
@@ -101,6 +103,8 @@ class ConnectionWorker:
         self.rng = rng or random.Random()
         self.stats = WorkerStats()
         self.connection = HttpConnection(timeout=timeout, environ=environ)
+        self.register_connection = register_connection
+        self.unregister_connection = unregister_connection
         self._writer: SegmentWriter | None = None
 
     # -- lifecycle ---------------------------------------------------------
@@ -128,8 +132,12 @@ class ConnectionWorker:
                     break
         finally:
             writer.close()
-            self.connection.close()
-            self._writer = None
+            try:
+                self.connection.close()
+            finally:
+                if self.unregister_connection is not None:
+                    self.unregister_connection(self.connection)
+                self._writer = None
 
     def abort(self) -> None:
         """Unblock a worker from another thread (shutdown-safe)."""
@@ -139,10 +147,13 @@ class ConnectionWorker:
 
     def _run_task(self, task: SegmentTask, writer: SegmentWriter) -> None:
         attempt = 0
+        reconnects = 0
         while True:
             if self.stop_event.is_set():
                 raise _StopRequested
             writer.reposition(int(task.pos))
+            before_pos = int(task.pos)
+            before_fetched = self.stats.bytes_fetched
             try:
                 self._transfer(task, writer)
                 return
@@ -171,15 +182,32 @@ class ConnectionWorker:
                 _ = exc
             except TransientError:
                 self.stats.retries += 1
+                # A ranged transfer that advanced the task and wrote bytes died mid-body:
+                # every reconnect gets closer to the end, so this is progress, not a stuck
+                # range.  Capture that before the single-stream reset below rewinds ``pos``.
+                progressed = (not self.single_stream
+                              and int(task.pos) > before_pos
+                              and self.stats.bytes_fetched > before_fetched)
                 if self.single_stream:
                     # A 200 response cannot resume at an offset; start this stream again.
                     task.pos = task.start
                     self.scheduler.update_progress(task, task.pos)
-                attempt += 1
-                if not can_retry(attempt):
-                    raise
-                self._sleep(compute_delay(attempt - 1, None, base=self.retry_base,
-                                          cap=self.retry_cap, rng=self.rng))
+                reconnects += 1
+                if reconnects > MAX_TASK_RECONNECTS:
+                    raise TransientError(
+                        f"gave up after {reconnects} reconnects for bytes "
+                        f"{task.start}-{task.end}")
+                if progressed:
+                    # Refund the consecutive-failure budget and retry at once: the bytes
+                    # already on disk are kept, so the next attempt starts from here.
+                    attempt = 0
+                else:
+                    attempt += 1
+                    if not can_retry(attempt):
+                        raise
+                self._sleep(compute_delay(0 if progressed else attempt - 1, None,
+                                          base=self.retry_base, cap=self.retry_cap,
+                                          rng=self.rng))
 
     def _sleep(self, seconds: float) -> None:
         if seconds > 0 and self.stop_event.wait(seconds):
@@ -188,6 +216,11 @@ class ConnectionWorker:
     # -- transfer ----------------------------------------------------------
 
     def _transfer(self, task: SegmentTask, writer: SegmentWriter) -> None:
+        registered = False
+        if self.register_connection is not None:
+            if not self.register_connection(self.connection):
+                raise _StopRequested
+            registered = True
         pos = int(task.pos)
         end = task.end
         request_headers = dict(self.headers)
@@ -240,6 +273,8 @@ class ConnectionWorker:
             response.close()
             if will_close:
                 self.connection.close()
+            if registered and self.unregister_connection is not None:
+                self.unregister_connection(self.connection)
 
     def _read_range_206(self, response: Response, task: SegmentTask,
                         writer: SegmentWriter, requested_end: int) -> None:
@@ -298,6 +333,8 @@ class ConnectionWorker:
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
                 if self.stop_event.is_set():
                     raise _StopRequested from exc
+                # HTTPResponse's buffered reader is not safely resumable after a socket
+                # timeout. _transfer closes this response/connection; retry starts fresh.
                 raise TransientError(f"read failed at offset {write_pos}: {exc}") from exc
             if not data:
                 break

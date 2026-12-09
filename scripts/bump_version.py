@@ -14,12 +14,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def replace_once(path: Path, pattern: str, replacement: str) -> bool:
-    text = path.read_text(encoding="utf-8-sig")
+    # newline="" on both ends preserves the file's exact line endings: the managed files are
+    # mixed (the PowerShell/toml sources are CRLF, docs/index.html is LF), and the default
+    # text-mode translation would rewrite a whole LF file to CRLF on Windows.
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        text = handle.read()
     new_text, count = re.subn(pattern, replacement, text, count=1)
     if count == 0:
         print(f"MISS  {path}  ({pattern})")
         return False
-    path.write_text(new_text, encoding="utf-8")
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(new_text)
     print(f"ok    {path}")
     return True
 
@@ -40,6 +45,8 @@ def main(argv: list[str]) -> int:
                        r"AM Downloader [0-9.]+ - Windows", f"AM Downloader {version} - Windows")
     ok &= replace_once(ROOT / "browser-extension/manifest.json",
                        r'"version": "[0-9.]+"', f'"version": "{version}"')
+    ok &= replace_once(ROOT / "docs/index.html",
+                       r'"softwareVersion": "[0-9.]+"', f'"softwareVersion": "{version}"')
     return 0 if ok else 1
 
 

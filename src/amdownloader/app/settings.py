@@ -28,7 +28,7 @@ class Settings:
     """Everything the GUI remembers between runs."""
 
     default_folder: str
-    max_conns: int = 8
+    max_conns: int = 64
     max_concurrent: int = 3
     clipboard_monitor: bool = False
     theme: str = "light"
@@ -49,7 +49,7 @@ class Settings:
         folder = self.default_folder or os.fspath(default_download_dir())
         return Settings(
             default_folder=folder,
-            max_conns=_clamp(self.max_conns, MIN_CONNS, MAX_CONNS, 8),
+            max_conns=_clamp(self.max_conns, MIN_CONNS, MAX_CONNS, 64),
             max_concurrent=_clamp(self.max_concurrent, MIN_CONCURRENT, MAX_CONCURRENT, 3),
             clipboard_monitor=bool(self.clipboard_monitor),
             theme=theme,
