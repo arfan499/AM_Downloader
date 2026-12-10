@@ -45,6 +45,8 @@ class DownloadRecord:
     error: str | None = None
     referer: str | None = None
     user_agent: str | None = None
+    expected_sha256: str | None = None
+    not_before: str | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -84,19 +86,21 @@ class DownloadRepository:
             """
             INSERT INTO downloads(
                 id, url, final_path, part_path, size, etag, last_modified, content_type,
-                state, conns, total_bytes, error, referer, user_agent, created_at, updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                state, conns, total_bytes, error, referer, user_agent,
+                expected_sha256, not_before, created_at, updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET
                 url=excluded.url, final_path=excluded.final_path, part_path=excluded.part_path,
                 size=excluded.size, etag=excluded.etag, last_modified=excluded.last_modified,
                 content_type=excluded.content_type, state=excluded.state, conns=excluded.conns,
                 total_bytes=excluded.total_bytes, error=excluded.error, referer=excluded.referer,
-                user_agent=excluded.user_agent, updated_at=excluded.updated_at
+                user_agent=excluded.user_agent, expected_sha256=excluded.expected_sha256,
+                not_before=excluded.not_before, updated_at=excluded.updated_at
             """,
             (record.id, record.url, record.final_path, record.part_path, record.size,
              record.etag, record.last_modified, record.content_type, record.state,
              record.conns, record.total_bytes, record.error, record.referer,
-             record.user_agent, created, updated),
+             record.user_agent, record.expected_sha256, record.not_before, created, updated),
         )
 
     def get_download(self, download_id: str) -> DownloadRecord | None:
@@ -130,6 +134,20 @@ class DownloadRepository:
         self.db.execute(
             "UPDATE downloads SET total_bytes=?, updated_at=? WHERE id=?",
             (total_bytes, utc_now_iso(), download_id),
+        )
+
+    def set_expected_sha256(self, download_id: str, value: str | None) -> None:
+        """Pin/clear the checksum a completed file must match. Touches only that column."""
+        self.db.execute(
+            "UPDATE downloads SET expected_sha256=?, updated_at=? WHERE id=?",
+            (value, utc_now_iso(), download_id),
+        )
+
+    def set_not_before(self, download_id: str, value: str | None) -> None:
+        """Schedule/clear a start time. Touches only that column. A sibling controller calls it."""
+        self.db.execute(
+            "UPDATE downloads SET not_before=?, updated_at=? WHERE id=?",
+            (value, utc_now_iso(), download_id),
         )
 
     def delete_download(self, download_id: str) -> None:
@@ -251,6 +269,20 @@ class DownloadRepository:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
 
+def _optional_column(row: object, key: str) -> object | None:
+    """Read *key* from a :class:`sqlite3.Row`, tolerating a column that is absent.
+
+    ``sqlite3.Row.__getitem__`` raises ``IndexError`` for an unknown column (it has no
+    ``.get``).  The two checksum/schedule columns are guaranteed by the migration, but a row
+    selected from an older projection or a not-yet-migrated handle must still load, so we
+    fall back to ``None`` rather than crash.
+    """
+    try:
+        return row[key]  # type: ignore[index]
+    except (IndexError, KeyError):
+        return None
+
+
 def _download_from_row(row: object) -> DownloadRecord:
     return DownloadRecord(
         id=row["id"], url=row["url"], final_path=row["final_path"],  # type: ignore[index]
@@ -260,7 +292,10 @@ def _download_from_row(row: object) -> DownloadRecord:
         content_type=row["content_type"], state=row["state"],  # type: ignore[index]
         conns=row["conns"], total_bytes=row["total_bytes"],  # type: ignore[index]
         error=row["error"], referer=row["referer"],  # type: ignore[index]
-        user_agent=row["user_agent"], created_at=row["created_at"],  # type: ignore[index]
+        user_agent=row["user_agent"],  # type: ignore[index]
+        expected_sha256=_optional_column(row, "expected_sha256"),
+        not_before=_optional_column(row, "not_before"),
+        created_at=row["created_at"],  # type: ignore[index]
         updated_at=row["updated_at"],  # type: ignore[index]
     )
 

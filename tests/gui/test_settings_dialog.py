@@ -547,6 +547,133 @@ class SettingsDialogProxyTests(unittest.TestCase):
         self.assertEqual(dialog.result.api_token, "test-token")
         self.assertEqual(dialog.result.proxy, "")
 
+    # -- v0.6.1: speed limit, finish notifications, queue-finish action -------
+
+    def test_speed_zero_renders_as_unlimited(self) -> None:
+        dialog = self._dialog(max_speed_kbps=0)
+        self.assertEqual(dialog._speed_var.get(), "0")
+        self.assertEqual(dialog._speed_hint_var.get(), TEXT["settings_speed_unlimited"])
+        dialog._speed_var.set("250")
+        self.assertEqual(dialog._speed_hint_var.get(), "")
+
+    def test_speed_round_trips_through_a_reopen(self) -> None:
+        dialog = self._dialog(max_speed_kbps=0)
+        dialog._speed_var.set("250")
+        dialog._on_ok()
+        self.assertEqual(dialog.result.max_speed_kbps, 250)
+
+        again = self._dialog(max_speed_kbps=dialog.result.max_speed_kbps)
+        self.assertEqual(again._speed_var.get(), "250")
+        self.assertEqual(again._speed_hint_var.get(), "")
+
+    def test_every_queue_finish_option_persists(self) -> None:
+        from amdownloader.ui.settings_dialog import QUEUE_LABELS
+        for value, label in QUEUE_LABELS.items():
+            with self.subTest(value=value):
+                dialog = self._dialog()
+                dialog._queue_action_var.set(label)
+                dialog._on_ok()
+                self.assertEqual(dialog.result.on_queue_finish, value)
+                # And it reopens showing the same label.
+                again = self._dialog(on_queue_finish=value)
+                self.assertEqual(again._queue_action_var.get(), label)
+
+    def test_notify_toggle_persists_both_ways(self) -> None:
+        dialog = self._dialog()
+        dialog._notify_var.set(False)
+        dialog._on_ok()
+        self.assertIs(dialog.result.notify_on_finish, False)
+
+        dialog = self._dialog(notify_on_finish=False)
+        self.assertFalse(dialog._notify_var.get())
+        dialog._notify_var.set(True)
+        dialog._on_ok()
+        self.assertIs(dialog.result.notify_on_finish, True)
+
+    # -- v0.6.1: per-host request profiles ------------------------------------
+
+    def test_auto_organise_checkbox_round_trips(self) -> None:
+        dialog = self._dialog()
+        self.assertIs(dialog._organise_var.get(), False)  # default off
+        dialog._organise_var.set(True)
+        dialog._on_ok()
+        self.assertIs(dialog.result.auto_organise, True)
+        again = self._dialog(auto_organise=True)
+        self.assertTrue(again._organise_var.get())
+
+    def test_profile_rows_round_trip_untouched(self) -> None:
+        profiles = {
+            "a.com": {"referer": "https://ref-a", "user_agent": "UA-a",
+                      "cookies": "sid=1; theme=dark"},
+            "b.org": {"user_agent": "only-ua"},
+        }
+        dialog = self._dialog(host_profiles=profiles)
+        # Two rows were rebuilt from settings, in stored order, values verbatim.
+        self.assertEqual([row["host"].get() for row in dialog._profile_rows],
+                         ["a.com", "b.org"])
+        first = dialog._profile_rows[0]
+        self.assertEqual(first["referer"].get(), "https://ref-a")
+        self.assertEqual(first["user_agent"].get(), "UA-a")
+        self.assertEqual(first["cookies"].get(), "sid=1; theme=dark")
+        dialog._on_ok()
+        self.assertEqual(dialog.result.host_profiles, profiles)
+        # Destroy released the rows like every other variable in this dialog.
+        self.assertEqual(dialog._profile_rows, [])
+        self.assertIsNone(dialog._profile_inner)
+
+    def test_profile_cookies_are_masked_and_the_toggle_reveals_them(self) -> None:
+        dialog = self._dialog(host_profiles={"a.com": {"cookies": SECRET}})
+        row = dialog._profile_rows[0]
+        self.assertEqual(row["cookie_entry"].cget("show"), "*",
+                         "a restored cookie would be readable on screen")
+        row["toggle"].invoke()  # Show
+        self.assertEqual(row["cookie_entry"].cget("show"), "")
+        self.assertEqual(row["toggle"].cget("text"), TEXT["profile_hide"])
+        row["toggle"].invoke()  # Hide again
+        self.assertEqual(row["cookie_entry"].cget("show"), "*")
+        self.assertEqual(row["toggle"].cget("text"), TEXT["profile_show"])
+        # Masking is display only: the saved value survives intact.
+        dialog._on_ok()
+        self.assertEqual(dialog.result.host_profiles["a.com"]["cookies"], SECRET)
+
+    def test_fully_blank_rows_are_dropped_on_save(self) -> None:
+        dialog = self._dialog(host_profiles={"keep.com": {"referer": "https://k"}})
+        dialog._add_profile_row()          # empty row via the Add button path
+        dialog._add_profile_row()          # and a second one
+        self.assertEqual(len(dialog._profile_rows), 3)
+        dialog._on_ok()
+        self.assertIsNotNone(dialog.result)
+        self.assertEqual(dialog.result.host_profiles, {"keep.com": {"referer": "https://k"}})
+
+    def test_a_malformed_host_blocks_ok_with_the_inline_message(self) -> None:
+        for bad in ("http://x.com", "bad host", "host:8080", "path/host"):
+            with self.subTest(bad=bad):
+                dialog = self._dialog()
+                dialog._add_profile_row({"host": bad, "referer": "https://r"})
+                dialog._on_ok()
+                self.assertIsNone(dialog.result, bad)
+                self.assertTrue(dialog.window.winfo_exists(), bad)
+                self.assertEqual(dialog._error_var.get(), TEXT["profile_bad_host"])
+
+    def test_duplicate_hosts_block_ok(self) -> None:
+        dialog = self._dialog()
+        dialog._add_profile_row({"host": "dup.com", "referer": "https://one"})
+        dialog._add_profile_row({"host": "DUP.com", "user_agent": "two"})
+        dialog._on_ok()
+        self.assertIsNone(dialog.result)
+        self.assertIn("dup.com", dialog._error_var.get())
+        self.assertEqual(dialog._error_var.get(), TEXT["profile_duplicate"].format(
+            host="dup.com"))
+
+    def test_adding_to_the_dialog_and_removing_a_row_works(self) -> None:
+        dialog = self._dialog(host_profiles={"gone.com": {"referer": "https://g"}})
+        (row,) = dialog._profile_rows
+        dialog._remove_profile_row(row)
+        self.assertEqual(dialog._profile_rows, [])
+        dialog._add_profile_row({"host": "new.io", "cookies": "c=1"})
+        dialog._on_ok()
+        self.assertEqual(dialog.result.host_profiles, {"new.io": {"cookies": "c=1"}})
+
 
 if __name__ == "__main__":
     unittest.main()

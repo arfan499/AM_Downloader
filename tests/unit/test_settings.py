@@ -160,6 +160,145 @@ class SettingsDefaultsTests(unittest.TestCase):
             settings = load_settings(config)
         self.assertEqual(settings.auto_update, "auto")
 
+    # -- v0.6.1: speed limit, finish notifications, queue-finish action -------
+
+    def test_new_settings_defaults(self) -> None:
+        from amdownloader.app.settings import MAX_SPEED_KBPS, QUEUE_ACTIONS
+        settings = default_settings()
+        self.assertEqual(settings.max_speed_kbps, 0)
+        self.assertTrue(settings.notify_on_finish)
+        self.assertEqual(settings.on_queue_finish, "nothing")
+        self.assertEqual(QUEUE_ACTIONS, ("nothing", "sleep", "shutdown", "quit"))
+        self.assertEqual(MAX_SPEED_KBPS, 1_000_000)
+
+    def test_max_speed_kbps_clamps_low_and_high(self) -> None:
+        from amdownloader.app.settings import MAX_SPEED_KBPS
+        self.assertEqual(Settings(default_folder="x", max_speed_kbps=-5).normalized().max_speed_kbps, 0)
+        self.assertEqual(Settings(default_folder="x", max_speed_kbps=0).normalized().max_speed_kbps, 0)
+        self.assertEqual(Settings(default_folder="x", max_speed_kbps=300).normalized().max_speed_kbps, 300)
+        self.assertEqual(
+            Settings(default_folder="x", max_speed_kbps=99_999_999).normalized().max_speed_kbps,
+            MAX_SPEED_KBPS)
+
+    def test_max_speed_kbps_non_numeric_falls_back_to_unlimited(self) -> None:
+        self.assertEqual(Settings(default_folder="x", max_speed_kbps="fast").normalized().max_speed_kbps, 0)
+
+    def test_unknown_queue_action_normalises_to_nothing(self) -> None:
+        for value in ("", "reboot", "HIBERNATE", None, 7):
+            settings = Settings(default_folder="x", on_queue_finish=value).normalized()
+            self.assertEqual(settings.on_queue_finish, "nothing", repr(value))
+
+    def test_every_queue_action_survives_normalisation(self) -> None:
+        from amdownloader.app.settings import QUEUE_ACTIONS
+        for value in QUEUE_ACTIONS:
+            settings = Settings(default_folder="x", on_queue_finish=value).normalized()
+            self.assertEqual(settings.on_queue_finish, value, value)
+
+    def test_notify_on_finish_normalises_to_bool(self) -> None:
+        self.assertIs(Settings(default_folder="x", notify_on_finish=1).normalized().notify_on_finish,
+                      True)
+        self.assertIs(Settings(default_folder="x", notify_on_finish=0).normalized().notify_on_finish,
+                      False)
+
+    def test_legacy_config_without_the_three_new_keys_loads(self) -> None:
+        # A config written before 0.6.1 has none of these keys: it must load with the defaults.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"default_folder": directory, "max_conns": 12}),
+                              encoding="utf-8")
+            settings = load_settings(config)
+        self.assertEqual(settings.max_conns, 12)
+        self.assertEqual(settings.max_speed_kbps, 0)
+        self.assertTrue(settings.notify_on_finish)
+        self.assertEqual(settings.on_queue_finish, "nothing")
+
+    def test_new_settings_survive_save_load_round_trip(self) -> None:
+        from amdownloader.app.settings import save_settings
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            save_settings(Settings(default_folder=directory, max_speed_kbps=250,
+                                   notify_on_finish=False, on_queue_finish="shutdown"), config)
+            settings = load_settings(config)
+        self.assertEqual(settings.max_speed_kbps, 250)
+        self.assertIs(settings.notify_on_finish, False)
+        self.assertEqual(settings.on_queue_finish, "shutdown")
+
+    # -- v0.6.1: host profiles, cookies at rest, auto-organise ----------------
+
+    def test_host_profiles_default_empty_and_organise_default_off(self) -> None:
+        settings = default_settings()
+        self.assertEqual(settings.host_profiles, {})
+        self.assertIs(settings.auto_organise, False)
+
+    def test_host_profiles_normalisation(self) -> None:
+        from amdownloader.app.settings import MAX_HOST_PROFILES
+        raw = {
+            " CDN.Example.COM ": {"referer": " https://ref ", "user_agent": "UA",
+                                  "cookies": "a=1", "bogus": "x"},
+            "port.host:8080": {"referer": "nope"},
+            "bad host": {"referer": "nope"},
+            "has/path": {"referer": "nope"},
+            "": {"referer": "nope"},
+            "keep.com": {"cookies": ""},          # every value blank -> host dropped
+            "num.com": {"user_agent": 5},         # non-str value pair dropped
+            "dup.com": {"referer": "first"},
+            "DUP.COM": {"referer": "second"},     # case collision: first wins
+        }
+        settings = Settings(default_folder="x", host_profiles=raw).normalized()
+        self.assertEqual(settings.host_profiles,
+                         {"cdn.example.com": {"referer": "https://ref", "user_agent": "UA",
+                                              "cookies": "a=1"},
+                          "dup.com": {"referer": "first"}})
+        # A non-dict profiles blob normalises to empty instead of raising.
+        self.assertEqual(Settings(default_folder="x", host_profiles="junk")
+                         .normalized().host_profiles, {})
+        # The cap: 250 hosts collapse to MAX_HOST_PROFILES.
+        many = {f"h{i}.com": {"referer": "r"} for i in range(250)}
+        self.assertEqual(len(Settings(default_folder="x", host_profiles=many)
+                             .normalized().host_profiles), MAX_HOST_PROFILES)
+
+    def test_host_profile_for_exact_suffix_longest_and_none(self) -> None:
+        from amdownloader.app.settings import host_profile_for
+        profiles = {"example.com": {"referer": "root"},
+                    "cdn.example.com": {"user_agent": "y"},
+                    "co.uk": {"referer": "tld"}}
+        self.assertEqual(host_profile_for(profiles, "cdn.example.com"), {"user_agent": "y"})
+        self.assertEqual(host_profile_for(profiles, "a.cdn.example.com"), {"user_agent": "y"})
+        self.assertEqual(host_profile_for(profiles, "www.example.com"), {"referer": "root"})
+        self.assertEqual(host_profile_for(profiles, "sub.example.co.uk"), {"referer": "tld"})
+        self.assertEqual(host_profile_for(profiles, "other.org"), {})
+        self.assertEqual(host_profile_for(profiles, "EXAMPLE.COM "), {"referer": "root"})
+        self.assertEqual(host_profile_for({}, "example.com"), {})
+        self.assertEqual(host_profile_for(None, "example.com"), {})
+        self.assertEqual(host_profile_for(profiles, ""), {})
+        # The result is a copy: editing it must never mutate the settings map.
+        got = host_profile_for(profiles, "example.com")
+        got["referer"] = "tampered"
+        self.assertEqual(profiles["example.com"], {"referer": "root"})
+
+    def test_cookie_profile_is_protected_on_disk_and_plain_in_memory(self) -> None:
+        from amdownloader.app.settings import save_settings
+        secret = "session=S3KRET-TOKEN; theme=dark"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            save_settings(Settings(default_folder=directory,
+                                   host_profiles={"a.com": {"cookies": secret,
+                                                             "referer": "https://ref"}}),
+                          config)
+            raw_text = config.read_text(encoding="utf-8")
+            self.assertNotIn("S3KRET-TOKEN", raw_text)  # never plaintext on disk
+            settings = load_settings(config)
+        self.assertEqual(settings.host_profiles["a.com"]["cookies"], secret)
+        self.assertEqual(settings.host_profiles["a.com"]["referer"], "https://ref")
+
+    def test_auto_organise_survives_save_load_round_trip(self) -> None:
+        from amdownloader.app.settings import save_settings
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            save_settings(Settings(default_folder=directory, auto_organise=True), config)
+            self.assertIs(load_settings(config).auto_organise, True)
+            self.assertIs(load_settings(Path(directory) / "absent.json").auto_organise, False)
+
 
 if __name__ == "__main__":
     unittest.main()

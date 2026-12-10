@@ -13,8 +13,14 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
+from amdownloader.engine import playlist
 from amdownloader.engine.errors import AuthError, PermanentError, RateLimited, TransientError
-from amdownloader.engine.httpc import DEFAULT_TIMEOUT, HttpConnection, Response
+from amdownloader.engine.httpc import (
+    DEFAULT_TIMEOUT,
+    HttpConnection,
+    Response,
+    strip_sensitive_headers,
+)
 from amdownloader.engine.retry import compute_delay, parse_retry_after
 from amdownloader.fs.naming import (
     filename_from_content_disposition,
@@ -44,6 +50,10 @@ class DownloadPlan:
     # False when a redirect left the original origin; callers must then drop the user's
     # ``Authorization``/``Cookie`` before talking to ``final_url``.
     credentials_allowed: bool = True
+    #: Set when the URL is an HLS/DASH manifest instead of a single file.  The engine
+    #: diverts to the playlist execution path; every byte-range field above then only
+    #: describes the manifest document itself.  ``None`` keeps the classic path identical.
+    stream: playlist.StreamPlan | None = None
 
     @property
     def validator(self) -> str | None:
@@ -159,6 +169,67 @@ def _probe_get(connection: HttpConnection, url: str,
         response.close()
 
 
+def _read_manifest(url: str, headers: Mapping[str, str] | None,
+                   auth: tuple[str, str] | None, timeout: float,
+                   proxy: str, proxy_password: str,
+                   stop_event: threading.Event | None,
+                   register_connection, unregister_connection) -> str:
+    """GET one manifest document as text (bounded by ``playlist.MAX_MANIFEST_BYTES``)."""
+    if stop_event is not None and stop_event.is_set():
+        raise TransientError("download stopped")
+    connection = HttpConnection(timeout=timeout, proxy=proxy,
+                                proxy_password=proxy_password)
+    registered = False
+    try:
+        if register_connection is not None:
+            if not register_connection(connection):
+                raise TransientError("download stopped")
+            registered = True
+        response = connection.request("GET", url, headers=headers, auth=auth)
+        try:
+            if response.status != 200:
+                raise _status_error(response)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                data = response.read(64 * 1024)
+                if not data:
+                    break
+                total += len(data)
+                if total > playlist.MAX_MANIFEST_BYTES:
+                    raise PermanentError("The manifest file is too large to parse")
+                chunks.append(data)
+        finally:
+            response.close()
+    finally:
+        try:
+            connection.close()
+        finally:
+            if registered and unregister_connection is not None:
+                unregister_connection(connection)
+    return playlist._decode_manifest_bytes(b"".join(chunks), url)
+
+
+def fetch_stream(kind: str, url: str, headers: Mapping[str, str] | None = None,
+                 auth: tuple[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT,
+                 proxy: str = "", proxy_password: str = "",
+                 stop_event: threading.Event | None = None,
+                 register_connection=None, unregister_connection=None) -> playlist.StreamPlan:
+    """Fetch and parse an HLS or DASH manifest into a :class:`playlist.StreamPlan`.
+
+    Raises :class:`PermanentError` for the honest refusals (encrypted, live, muxing)
+    and the usual typed errors for transport failures.
+    """
+    def read(target: str) -> str:
+        return _read_manifest(target, headers, auth, timeout, proxy, proxy_password,
+                              stop_event, register_connection, unregister_connection)
+
+    text = read(url)
+    if kind == playlist.HLS:
+        return playlist.parse_hls(text, url, read)
+    return playlist.parse_dash(text, url)
+
+
 def probe(url: str, headers: Mapping[str, str] | None = None,
           auth: tuple[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT,
           user_agent: str | None = None,
@@ -236,7 +307,25 @@ def probe(url: str, headers: Mapping[str, str] | None = None,
             content_type=get_plan.content_type or head_plan.content_type,
         )
     same_origin = split_url(url).origin == split_url(get_plan.final_url).origin
-    return replace(get_plan, credentials_allowed=same_origin)
+    plan = replace(get_plan, credentials_allowed=same_origin)
+    kind = (playlist.kind_from_url(url)
+            or playlist.kind_from_url(plan.final_url)
+            or playlist.kind_from_content(plan.content_type))
+    if kind is None:
+        return plan
+    # A redirect to another origin means the user's credentials belong to the host they
+    # typed, not this one; the manifest must not leak them either.
+    stream_headers = dict(headers or {})
+    stream_auth = auth
+    if not same_origin:
+        stream_headers = strip_sensitive_headers(stream_headers)
+        stream_auth = None
+    stream = fetch_stream(kind, plan.final_url, headers=stream_headers, auth=stream_auth,
+                          timeout=timeout, proxy=proxy, proxy_password=proxy_password,
+                          stop_event=stop_event,
+                          register_connection=register_connection,
+                          unregister_connection=unregister_connection)
+    return replace(plan, stream=stream, filename=stream.filename)
 
 
-__all__ = ["DEFAULT_FILENAME", "DownloadPlan", "probe"]
+__all__ = ["DEFAULT_FILENAME", "DownloadPlan", "fetch_stream", "probe"]

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import queue
+import re
 import sys
 import threading
 import time
@@ -26,19 +28,30 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
+from amdownloader.engine import playlist
 from amdownloader.engine.autotune import GROWTH_GAIN, STARTING_CONNS, choose_workers
 from amdownloader.engine.errors import (
     EngineStuckError,
     PermanentError,
     RangeIgnored,
+    RateLimited,
     ResourceChanged,
     ResponseMismatch,
     TransientError,
 )
-from amdownloader.engine.httpc import HttpConnection, strip_sensitive_headers
+from amdownloader.engine.httpc import HttpConnection, range_header, strip_sensitive_headers
 from amdownloader.engine.planner import DownloadPlan, probe
 from amdownloader.engine.ratelimit import TokenBucket
-from amdownloader.engine.retry import BASE_DELAY, MAX_DELAY
+from amdownloader.engine.retry import (
+    BASE_DELAY,
+    MAX_DELAY,
+    RATE_LIMITED,
+    TRANSIENT,
+    can_retry,
+    classify_status,
+    compute_delay,
+    parse_retry_after,
+)
 from amdownloader.engine.scheduler import SegmentScheduler
 from amdownloader.engine.segmenter import (
     MIN_SEGMENT_BYTES,
@@ -78,6 +91,11 @@ class EngineProgress:
     active_workers: int
     elapsed: float
     restarts: int = 0
+    # Playlist downloads where segment sizes are unknown cannot express progress in
+    # bytes; they fill these two fields instead.  Additive with ``None`` defaults so
+    # every existing consumer compiles and behaves identically.
+    segments_done: int | None = None
+    segments_total: int | None = None
 
 
 @dataclass(slots=True)
@@ -123,6 +141,34 @@ class EngineConfig:
     #: Proxy password supplied separately from the spec (settings keep the password out of the
     #: stored URL).  Empty means the spec carries any credential itself.
     proxy_password: str = ""
+
+
+class _StreamStop(Exception):
+    """Internal: the engine asked a stream worker to stop at a frame boundary."""
+
+
+_STREAM_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_STREAM_FRAME_BYTES = 64 * 1024
+
+
+@dataclass(slots=True)
+class _StreamContext:
+    """Shared state for one playlist run (workers write through the engine lock)."""
+
+    headers: dict[str, str]
+    auth: tuple[str, str] | None
+    limiter: TokenBucket | None
+    lock: threading.Lock
+    done: dict[int, int]
+    connections: list[HttpConnection]
+    errors: list[BaseException]
+    checkpoint_path: Path
+    digest: str
+    parts_total: int
+    fetched: int = 0
+    written: int = 0
+    retries: int = 0
+    last_checkpoint_count: int = 0
 
 
 class DownloadEngine:
@@ -183,6 +229,8 @@ class DownloadEngine:
                 dial_downs=self._dial_downs(), retries=self._retries(),
                 restarts=self.restarts, error="stopped")
         self.plan = plan
+        if plan.stream is not None:
+            return self._run_stream(plan)
         tasks = self._starting_tasks(plan)
         part = PartFile(self._part_path(), plan.size,
                         flush_interval=self.config.flush_interval)
@@ -597,6 +645,339 @@ class DownloadEngine:
         finally:
             writer.close()
 
+    # -- playlist (stream) execution ---------------------------------------
+
+    def _run_stream(self, plan: DownloadPlan) -> DownloadResult:
+        """Download an HLS/DASH stream in parallel into a single output file.
+
+        Spool-then-concatenate, not one preallocated part file: HLS media playlists
+        (and DASH templates without explicit byte ranges) never declare segment sizes
+        before the fetch, so cumulative offsets cannot be computed up front, and an
+        in-order writer fed by the pool would serialise completion to playlist order
+        (head-of-line blocking) and defeat the entire point of parallel segments.
+        Instead each segment is written to its own spool file the moment its worker
+        finishes, and the pieces are concatenated once, in order, into the part file
+        and atomically committed.  Peak disk use is therefore roughly 2x the output
+        size (spool plus the assembled part file); both are removed on commit.
+
+        Resume uses a JSON checkpoint next to the part file (see
+        :mod:`amdownloader.engine.playlist`): completed segments are skipped on a
+        re-add as long as their spool files survived, so no database columns are
+        needed.  Progress is reported in bytes written plus segments done/total.
+        """
+        stream = plan.stream
+        parts = stream.parts()
+        part_path = self._part_path()
+        spool_dir, checkpoint_path = playlist.stream_paths(part_path)
+        completed = playlist.load_checkpoint(checkpoint_path, stream.digest)
+        valid: dict[int, int] = {}
+        for index, size in completed.items():
+            if 0 <= index < len(parts):
+                try:
+                    if playlist.spool_part_path(spool_dir, index).stat().st_size == size:
+                        valid[index] = size
+                except OSError:
+                    continue
+        if completed and not valid:
+            # Every recorded byte vanished with the spool: start clean rather than
+            # carry a checkpoint that can no longer save any requests.
+            playlist.clear_stream_state(part_path)
+        request_headers, request_auth = self._request_credentials(plan)
+        limiter = (TokenBucket(self.config.rate_limit)
+                   if self.config.rate_limit and self.config.rate_limit > 0 else None)
+        ctx = _StreamContext(
+            headers=request_headers, auth=request_auth, limiter=limiter,
+            lock=threading.Lock(), done=valid, connections=[], errors=[],
+            checkpoint_path=checkpoint_path, digest=stream.digest, parts_total=len(parts),
+            written=sum(valid.values()), last_checkpoint_count=len(valid))
+        pending = [index for index in range(len(parts)) if index not in ctx.done]
+        if pending:
+            self._run_stream_workers(ctx, parts, spool_dir, pending)
+        if self.stop_event.is_set():
+            with ctx.lock:
+                playlist.save_checkpoint(ctx.checkpoint_path, ctx.digest, ctx.done)
+                ctx.last_checkpoint_count = len(ctx.done)
+                written, fetched, retries = ctx.written, ctx.fetched, ctx.retries
+            self._emit_stream_progress(ctx, written, 0.0, 0)
+            return DownloadResult(
+                path=os.fspath(self.config.dest), size=written, sha256="",
+                fetched_bytes=fetched, elapsed=time.monotonic() - self._started,
+                complete=False, retries=retries, restarts=self.restarts, error="stopped")
+        if ctx.errors:
+            # Honest failure: the spool and checkpoint stay on disk so a re-add
+            # resumes instead of re-downloading everything.
+            raise ctx.errors[0]
+        missing = [index for index in range(len(parts)) if index not in ctx.done]
+        if missing:
+            raise TransientError(  # pragma: no cover - queue/worker invariant
+                f"{len(missing)} stream segments finished without being recorded")
+        final, total = self._assemble_stream(ctx, parts, spool_dir, part_path)
+        with ctx.lock:
+            self._extra_fetched += ctx.fetched
+            retries = ctx.retries
+        self._emit_progress(total, total, 0.0, 0,
+                            segments_done=ctx.parts_total, segments_total=ctx.parts_total)
+        return DownloadResult(
+            path=os.fspath(final), size=total, sha256=sha256_file(final),
+            fetched_bytes=self._fetched_bytes(), elapsed=time.monotonic() - self._started,
+            complete=True, retries=retries, restarts=self.restarts)
+
+    def _run_stream_workers(self, ctx: _StreamContext, parts: Sequence[playlist.StreamSegment],
+                            spool_dir: Path, pending: Sequence[int]) -> None:
+        spool_dir.mkdir(parents=True, exist_ok=True)
+        tasks: queue.SimpleQueue[int] = queue.SimpleQueue()
+        for index in pending:
+            tasks.put(index)
+        # Concurrency policy: the same ceiling as a normal download (``conns``, the
+        # user's max connections).  The byte-range auto-tuner grows connections while
+        # throughput per connection grows; whole-segment tasks have no partial range
+        # to hand out, so the honest cap is min(conns, segments pending) and we start
+        # there instead of ramping.
+        worker_count = max(1, min(self.config.conns, len(pending)))
+        threads = [threading.Thread(target=self._stream_worker_loop,
+                                    args=(ctx, parts, spool_dir, tasks),
+                                    name=f"amdl-stream-{index}", daemon=True)
+                   for index in range(worker_count)]
+        for thread in threads:
+            thread.start()
+        last_speed_time = self._started
+        last_speed_bytes = ctx.written
+        try:
+            while True:
+                now = time.monotonic()
+                if now - last_speed_time >= 0.25:
+                    downloaded = ctx.written
+                    speed = ((downloaded - last_speed_bytes) / (now - last_speed_time)
+                             if now > last_speed_time else 0.0)
+                    active = sum(1 for thread in threads if thread.is_alive())
+                    self._emit_stream_progress(ctx, downloaded, speed, active)
+                    last_speed_time = now
+                    last_speed_bytes = downloaded
+                if ctx.errors or self.stop_event.is_set():
+                    with ctx.lock:
+                        connections = list(ctx.connections)
+                    for connection in connections:
+                        try:
+                            connection.abort()
+                        except BaseException:
+                            pass
+                if not any(thread.is_alive() for thread in threads):
+                    break
+                self.stop_event.wait(self.config.progress_every)
+        finally:
+            for thread in threads:
+                thread.join(timeout=10.0)
+            stuck = [thread for thread in threads if thread.is_alive()]
+            if stuck:
+                with ctx.lock:
+                    connections = list(ctx.connections)
+                for connection in connections:
+                    try:
+                        connection.abort()
+                    except BaseException:
+                        pass
+                for thread in stuck:
+                    thread.join(timeout=5.0)
+                stuck = [thread for thread in threads if thread.is_alive()]
+                if stuck:
+                    raise EngineStuckError(_worker_diagnostics(stuck))
+
+    def _stream_worker_loop(self, ctx: _StreamContext,
+                            parts: Sequence[playlist.StreamSegment], spool_dir: Path,
+                            tasks: "queue.SimpleQueue[int]") -> None:
+        connection = HttpConnection(timeout=self.config.timeout,
+                                    proxy=self.config.proxy,
+                                    proxy_password=self.config.proxy_password)
+        if not self._register_connection(connection):
+            return
+        with ctx.lock:
+            ctx.connections.append(connection)
+        try:
+            while not self.stop_event.is_set() and not ctx.errors:
+                try:
+                    index = tasks.get_nowait()
+                except queue.Empty:
+                    break
+                attempt = 0
+                while True:
+                    if self.stop_event.is_set() or ctx.errors:
+                        break
+                    try:
+                        size = self._stream_fetch_part(ctx, connection, parts[index],
+                                                       spool_dir, index)
+                    except _StreamStop:
+                        break
+                    except RateLimited as exc:
+                        with ctx.lock:
+                            ctx.retries += 1
+                        attempt += 1
+                        if not can_retry(attempt):
+                            with ctx.lock:
+                                ctx.errors.append(exc)
+                            break
+                        if self._stream_backoff(
+                                compute_delay(attempt - 1, exc.retry_after,
+                                              base=self.config.retry_base,
+                                              cap=self.config.retry_cap)):
+                            break
+                        continue
+                    except TransientError as exc:
+                        with ctx.lock:
+                            ctx.retries += 1
+                        attempt += 1
+                        if not can_retry(attempt):
+                            with ctx.lock:
+                                ctx.errors.append(exc)
+                            break
+                        if self._stream_backoff(compute_delay(
+                                attempt - 1, None, base=self.config.retry_base,
+                                cap=self.config.retry_cap)):
+                            break
+                        connection.close()
+                        continue
+                    except BaseException as exc:
+                        with ctx.lock:
+                            if not ctx.errors:
+                                ctx.errors.append(exc)
+                        break
+                    with ctx.lock:
+                        ctx.done[index] = size
+                        ctx.written += size
+                        if (len(ctx.done) - ctx.last_checkpoint_count
+                                >= playlist.CHECKPOINT_EVERY):
+                            playlist.save_checkpoint(ctx.checkpoint_path, ctx.digest,
+                                                     ctx.done)
+                            ctx.last_checkpoint_count = len(ctx.done)
+                    break
+        finally:
+            with ctx.lock:
+                if connection in ctx.connections:
+                    ctx.connections.remove(connection)
+            try:
+                connection.close()
+            finally:
+                self._unregister_connection(connection)
+
+    def _stream_backoff(self, delay: float) -> bool:
+        """Wait a retry delay; ``True`` when the stop event ended it."""
+        if delay > 0 and self.stop_event.wait(delay):
+            return True
+        return self.stop_event.is_set()
+
+    def _stream_fetch_part(self, ctx: _StreamContext, connection: HttpConnection,
+                           segment: playlist.StreamSegment, spool_dir: Path,
+                           index: int) -> int:
+        if self.stop_event.is_set():
+            raise _StreamStop
+        headers = dict(ctx.headers)
+        if segment.start is not None:
+            headers["Range"] = range_header(segment.start, segment.end)
+        response = connection.request("GET", segment.url, headers=headers, auth=ctx.auth)
+        try:
+            status = response.status
+            expected = 206 if segment.start is not None else 200
+            if status != expected:
+                category = classify_status(status)
+                if category == RATE_LIMITED:
+                    raise RateLimited(f"HTTP {status} for a stream segment",
+                                      retry_after=parse_retry_after(
+                                          response.header("Retry-After")),
+                                      status=status)
+                if category == TRANSIENT:
+                    raise TransientError(f"HTTP {status} for a stream segment")
+                raise PermanentError(f"HTTP {status} for a stream segment")
+            encoding = response.header("Content-Encoding")
+            if encoding is not None and encoding.strip().lower() != "identity":
+                raise PermanentError("A stream segment was sent with a transfer encoding")
+            if segment.start is not None:
+                match = _STREAM_CONTENT_RANGE_RE.match(
+                    (response.header("Content-Range") or "").strip())
+                if (not match or int(match.group(1)) != segment.start
+                        or int(match.group(2)) != segment.end):
+                    raise ResponseMismatch("a ranged stream segment came back with the "
+                                           "wrong Content-Range")
+            tmp_path = spool_dir / f"part-{index:06d}.tmp"
+            size = 0
+            try:
+                with tmp_path.open("wb") as handle:
+                    while True:
+                        if self.stop_event.is_set():
+                            raise _StreamStop
+                        try:
+                            data = response.read(_STREAM_FRAME_BYTES)
+                        except OSError as exc:
+                            if self.stop_event.is_set():
+                                raise _StreamStop from exc
+                            raise TransientError(f"stream segment read failed: {exc}") from exc
+                        if not data:
+                            break
+                        handle.write(data)
+                        size += len(data)
+                        with ctx.lock:
+                            ctx.fetched += len(data)
+                        if ctx.limiter is not None:
+                            ctx.limiter.acquire(len(data))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if segment.size is not None and size != segment.size:
+                    raise ResponseMismatch(
+                        f"stream segment sent {size} bytes, manifest says {segment.size}")
+                os.replace(tmp_path, playlist.spool_part_path(spool_dir, index))
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                # A failed or aborted body read can desynchronise the keep-alive
+                # socket; drop it so the next part starts from a clean one.
+                connection.close()
+                raise
+            return size
+        finally:
+            will_close = response.will_close
+            response.close()
+            if will_close:
+                connection.close()
+
+    def _assemble_stream(self, ctx: _StreamContext, parts: Sequence[playlist.StreamSegment],
+                         spool_dir: Path, part_path: Path) -> tuple[Path, int]:
+        with ctx.lock:
+            sizes = dict(ctx.done)
+        total = sum(sizes[index] for index in range(len(parts)))
+        part = PartFile(part_path, total)
+        try:
+            writer = part.writer(0)
+            try:
+                cursor = 0
+                for index in range(len(parts)):
+                    with playlist.spool_part_path(spool_dir, index).open("rb") as handle:
+                        while True:
+                            chunk = handle.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            writer.write(cursor, chunk)
+                            cursor += len(chunk)
+            finally:
+                writer.close()
+            final = part.commit(self.config.dest, expected_size=total)
+        except BaseException:
+            part.close()
+            raise
+        playlist.clear_stream_state(part_path)
+        return final, total
+
+    def _emit_stream_progress(self, ctx: _StreamContext, downloaded: int, speed: float,
+                              active: int) -> None:
+        callback = self.progress_callback
+        if callback is None:
+            return
+        with ctx.lock:
+            segments_done = len(ctx.done)
+        callback(EngineProgress(
+            downloaded=downloaded, total=None, speed=speed, active_workers=active,
+            elapsed=time.monotonic() - self._started, restarts=self.restarts,
+            segments_done=segments_done, segments_total=ctx.parts_total))
+
     # -- checkpoints / results --------------------------------------------
 
     def _checkpoint(self, part: PartFile, tasks: Sequence[SegmentTask], stop: bool) -> None:
@@ -606,14 +987,17 @@ class DownloadEngine:
         self.progress_store.save(tasks, total)
 
     def _emit_progress(self, downloaded: int, total: int | None, speed: float,
-                       active: int) -> None:
+                       active: int, segments_done: int | None = None,
+                       segments_total: int | None = None) -> None:
         callback = self.progress_callback
         if callback is None:
             return
         progress = EngineProgress(downloaded=downloaded, total=total, speed=speed,
                                   active_workers=active,
                                   elapsed=time.monotonic() - self._started,
-                                  restarts=self.restarts)
+                                  restarts=self.restarts,
+                                  segments_done=segments_done,
+                                  segments_total=segments_total)
         callback(progress)
 
     def _finish_result(self, final: Path, size: int, complete: bool,

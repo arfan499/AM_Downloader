@@ -7,6 +7,7 @@ the controller's in-memory snapshot and consumes events on the Tk thread.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import queue
 import threading
@@ -16,9 +17,15 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+try:  # Windows-only; a headless or non-nt run must still import cleanly.
+    import winsound
+except ImportError:  # pragma: no cover - exercised only off Windows
+    winsound = None
+
 from amdownloader import __version__
 from amdownloader.app import update
-from amdownloader.app.controller import STATE_REMOVED, DownloadController, DownloadView
+from amdownloader.app.controller import (MAX_BATCH, STATE_REMOVED, AddResult,
+                                         DownloadController, DownloadView)
 from amdownloader.app.events import Event, Failed, Finished, LogLine, Progress, StateChanged
 from amdownloader.app.settings import Settings, ensure_api_token, save_settings
 from amdownloader.app.local_api import LocalApi
@@ -31,6 +38,7 @@ from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.update_dialog import UpdateDialog, headline_for
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import apply_theme, resolve_mode, tag_colors
+from amdownloader.util.hashutil import sha256_file
 from amdownloader.util.urlutil import is_http_url
 
 COLUMNS = (
@@ -69,6 +77,8 @@ CATEGORY_TEXT_KEYS: dict[str, str] = {
 SIDEBAR_WIDTH = 110
 #: Name of the background auto-update download thread (tests look it up by name).
 AUTO_UPDATE_THREAD = "amdl-update-auto"
+#: Name of the off-thread SHA-256 computation started by Copy SHA-256.
+SHA_COPY_THREAD = "amdl-sha-copy"
 #: Minimum seconds between two auto-update progress messages on the Tk thread.
 AUTO_PROGRESS_INTERVAL_S = 0.25
 #: Download states that must never be interrupted by an automatic app restart.
@@ -78,6 +88,30 @@ BUSY_STATES = ("active", "queued")
 def queue_is_busy(views) -> bool:
     """True while any download is active or queued; the updater must not restart then."""
     return any(getattr(view, "state", "") in BUSY_STATES for view in views)
+
+
+#: Actions offered by the row context menu, in menu order; a separator precedes ``retry``.
+MENU_ACTIONS: tuple[str, ...] = ("start_now", "move_up", "move_down", "retry", "show_error")
+
+
+def _menu_state(action: str, view: DownloadView | None) -> bool:
+    """Pure enable/disable rule for one context-menu action on one snapshot row.
+
+    Kept free of Tk so tests pin the whole truth table directly.  An action that this
+    returns ``False`` for is greyed out in the menu, and :meth:`MainWindow._run_menu_action`
+    refuses it again, so a disabled item can never act even if Tk fired its command.
+    """
+    if view is None:
+        return False
+    if action == "start_now":
+        return view.state in ("queued", "paused")
+    if action in ("move_up", "move_down"):
+        return view.state == "queued"
+    if action == "retry":
+        return view.state in ("failed", "canceled")
+    if action == "show_error":
+        return bool(view.error)
+    return False
 
 
 def _auto_update_worker(release, results, proxy_setting: str,
@@ -108,6 +142,195 @@ def _auto_update_worker(release, results, proxy_setting: str,
         results.put(("error", exc))
         return
     results.put(("ready", handoff))
+
+
+def _sha256_copy_worker(path: str, results: "queue.SimpleQueue[tuple[str, str]]") -> None:
+    """Hash a finished file off the Tk thread and post the outcome to ``results``.
+
+    Module-level like :func:`_auto_update_worker`: the thread target can never capture the
+    window (and with it Tkinter).  Hashing a multi-gigabyte file is slow, so the button does
+    its work here; the clipboard calls happen back on the Tk thread in
+    ``MainWindow._poll_sha_result``.  ``sha256_file`` is looked up at call time (module
+    global) so tests can patch ``amdownloader.ui.main_window.sha256_file``.
+    """
+    try:
+        digest = sha256_file(path)
+    except Exception as exc:  # noqa: BLE001 - surfaced on the Tk thread, never re-raised
+        results.put(("error", f"{type(exc).__name__}: {exc}"))
+        return
+    results.put(("ok", digest))
+
+
+# -- completion notification: sound + tray balloon (Windows, best-effort, never raises) -----
+
+def _beep_finish() -> None:
+    """Play the Windows "information" sound. Guarded by platform and try/except so a windowed
+    PyInstaller build whose sound subsystem is unavailable can never crash the Tk thread."""
+    if os.name != "nt" or winsound is None:
+        return
+    try:
+        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+    except Exception:  # noqa: BLE001 - no sound is strictly better than a crash
+        pass
+
+
+# ``close_to_tray`` is only a taskbar minimise (root.iconify()); there is no persistent system-tray
+# notify icon to hang a balloon on. So a transient, hidden message-only window (HWND_MESSAGE) owns
+# the balloon for its display window and is torn down on the worker thread that created it.
+_NIM_ADD, _NIM_MODIFY, _NIM_DELETE = 0x0, 0x1, 0x2
+_NIF_MESSAGE, _NIF_ICON, _NIF_TIP, _NIF_INFO = 0x1, 0x2, 0x4, 0x10
+_NIIF_INFO = 0x1
+_WM_USER = 0x0400
+_WM_CLOSE, _WM_DESTROY, _WM_TIMER = 0x0010, 0x0002, 0x0113
+_IDI_APPLICATION = 32512
+_BALLOON_MS = 8000
+_HWND_MESSAGE = -3  # HWND_MESSAGE: parent for a message-only window
+
+
+class _NotifyIconDataW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("hWnd", ctypes.c_void_p),
+        ("uID", ctypes.c_uint32),
+        ("uFlags", ctypes.c_uint32),
+        ("uCallbackMessage", ctypes.c_uint32),
+        ("hIcon", ctypes.c_void_p),
+        ("szTip", ctypes.c_wchar * 128),
+        ("dwState", ctypes.c_uint32),
+        ("dwStateMask", ctypes.c_uint32),
+        ("szInfo", ctypes.c_wchar * 256),
+        ("uTimeout", ctypes.c_uint32),
+        ("szInfoTitle", ctypes.c_wchar * 64),
+        ("dwInfoFlags", ctypes.c_uint32),
+        ("guidItem", ctypes.c_byte * 16),
+        ("hBalloonIcon", ctypes.c_void_p),
+    ]
+
+
+class _WndClassExW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("style", ctypes.c_uint32),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int32),
+        ("cbWndExtra", ctypes.c_int32),
+        ("hInstance", ctypes.c_void_p),
+        ("hIcon", ctypes.c_void_p),
+        ("hCursor", ctypes.c_void_p),
+        ("hbrBackground", ctypes.c_void_p),
+        ("lpszMenuName", ctypes.c_wchar_p),
+        ("lpszClassName", ctypes.c_wchar_p),
+        ("hIconSm", ctypes.c_void_p),
+    ]
+
+
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint32,
+                              ctypes.c_size_t, ctypes.c_size_t)
+
+
+def _balloon_thread(title: str, text: str) -> None:
+    """Create a hidden message-only window, post the balloon, pump messages, tear it down.
+
+    Runs on its own daemon thread so the Tk thread is never blocked by the Win32 message loop.
+    Every Win32 call is inside the outer try/except; a platform where any of this is unavailable
+    simply shows no balloon (the beep still plays), which is honest degradation, not a fake success.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                          ctypes.c_size_t, ctypes.c_size_t]
+        user32.CreateWindowExW.restype = ctypes.c_void_p
+        user32.LoadIconW.restype = ctypes.c_void_p
+        user32.PostQuitMessage.argtypes = [ctypes.c_int32]
+        shell32.Shell_NotifyIconW.restype = ctypes.c_int32
+        shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint32,
+                                             ctypes.POINTER(_NotifyIconDataW)]
+        running = [True]
+
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == _WM_TIMER:
+                user32.KillTimer(hwnd, 1)
+                user32.DestroyWindow(hwnd)
+            elif msg == _WM_CLOSE:
+                user32.DestroyWindow(hwnd)
+            elif msg == _WM_DESTROY:
+                user32.PostQuitMessage(0)
+                running[0] = False
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        callback = _WNDPROC(wnd_proc)  # kept alive for the whole loop
+        instance = ctypes.windll.kernel32.GetModuleHandleW(None)
+        cls = _WndClassExW()
+        cls.cbSize = ctypes.sizeof(cls)
+        cls.lpfnWndProc = ctypes.cast(callback, ctypes.c_void_p)
+        cls.hInstance = instance
+        cls.lpszClassName = "AMDLBalloonWnd"
+        if not user32.RegisterClassExW(ctypes.byref(cls)):
+            return
+        try:
+            hwnd = user32.CreateWindowExW(
+                0, cls.lpszClassName, "AMDL", 0, 0, 0, 0, 0,
+                _HWND_MESSAGE, 0, instance, None)
+            if not hwnd:
+                return
+            icon = user32.LoadIconW(None, ctypes.c_wchar_p(_IDI_APPLICATION))
+            nid = _NotifyIconDataW()
+            nid.cbSize = ctypes.sizeof(nid)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+            nid.uCallbackMessage = _WM_USER
+            nid.hIcon = icon or None
+            nid.szTip = "AM Downloader"
+            shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
+            nid.uFlags = _NIF_INFO
+            nid.dwInfoFlags = _NIIF_INFO
+            nid.uTimeout = _BALLOON_MS
+            nid.szInfoTitle = (title or "")[:63]
+            nid.szInfo = (text or "")[:255]
+            shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+            user32.SetTimer(hwnd, 1, _BALLOON_MS, None)
+            from ctypes import wintypes
+            message = wintypes.MSG()
+            wparam = wintypes.WPARAM(0)
+            lparam = wintypes.LPARAM(0)
+            while running[0]:
+                got = user32.PeekMessageW(ctypes.byref(message), 0, 0, 0, 1)  # PM_REMOVE
+                if not got:
+                    time.sleep(0.05)
+                    continue
+                user32.TranslateMessage(ctypes.byref(message))
+                user32.DispatchMessageW(ctypes.byref(message))
+            shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+        finally:
+            user32.UnregisterClassW(cls.lpszClassName, instance)
+    except Exception:  # noqa: BLE001 - a missing/odd tray is never worth a crash
+        return
+
+
+def _show_balloon_on_thread(title: str, text: str) -> None:
+    if os.name != "nt":
+        return
+    threading.Thread(target=_balloon_thread, args=(title, text),
+                     name="amdl-balloon", daemon=True).start()
+
+
+def _perform_queue_action(action: str) -> None:
+    """Run the machine action the queue-finish setting opted into. Windows-only, best-effort."""
+    if os.name != "nt":
+        return
+    try:
+        if action == "sleep":
+            ctypes.windll.powrprof.SetSuspendState(0, 1, 0)
+        elif action == "shutdown":
+            os.system("shutdown /s /t 30")  # 30 s grace so a misclick is still abortable
+    except Exception:  # noqa: BLE001 - never let a refused power action reach the Tk thread
+        pass
+
+
+# -- end completion notification helpers ------------------------------------------------------
 
 
 class _ApiAddCallback:
@@ -152,6 +375,11 @@ class MainWindow:
         self._api_callback = _ApiAddCallback(controller, settings.default_folder)
         self._update_results: queue.SimpleQueue[object] = queue.SimpleQueue()
         self._update_poll_id: str | None = None
+        # Copy SHA-256: results from the hash worker, its poll timer, and a busy guard
+        # (one in-flight computation at a time; the button stays disabled while it runs).
+        self._sha_results: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
+        self._sha_poll_id: str | None = None
+        self._sha_copy_busy = False
         # Automatic-update state: phase is idle | downloading | ready | deferred | installing.
         self._update_cancel = threading.Event()
         self._update_handoff: tuple | None = None
@@ -159,6 +387,12 @@ class MainWindow:
         self._update_phase = "idle"
         self._update_prompted = False
         self._update_deferred_shown = False
+        # Guards so the queue-finish action fires only on a busy->idle transition
+        # (never for a queue that starts empty), and at most once per run.
+        self._queue_had_work = False
+        self._queue_action_done = False
+        # Row the context menu was opened for (Tk thread only).
+        self._menu_row: str | None = None
 
         self.root.title(TEXT["app_title"])
         self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
@@ -266,6 +500,27 @@ class MainWindow:
         self.tree.bind("<Control-a>", self._on_select_all)
         self.tree.bind("<Double-1>", self._on_double_click)
 
+        # Row context menu: queue control and failure inspection, enabled per the pure
+        # _menu_state rule so impossible actions are greyed and inert.
+        self._row_menu = tk.Menu(self.tree, tearoff=0)
+        self._menu_indices: dict[str, int] = {}
+        index = 0
+        for action in ("start_now", "move_up", "move_down"):
+            self._menu_indices[action] = index
+            self._row_menu.add_command(
+                label=TEXT[f"action_{action}"],
+                command=lambda chosen=action: self._run_menu_action(chosen))
+            index += 1
+        self._row_menu.add_separator()
+        index += 1
+        for action in ("retry", "show_error"):
+            self._menu_indices[action] = index
+            self._row_menu.add_command(
+                label=TEXT[f"action_{action}"],
+                command=lambda chosen=action: self._run_menu_action(chosen))
+            index += 1
+        self.tree.bind("<Button-3>", self._on_right_click)
+
     def _build_details(self) -> None:
         frame = ttk.LabelFrame(self.root, text=TEXT["details_title"], padding=(10, 6))
         frame.grid(row=2, column=1, sticky="ew", padx=8, pady=(0, 6))
@@ -282,6 +537,7 @@ class MainWindow:
             "speed": tk.StringVar(master=self.root), "eta": tk.StringVar(master=self.root),
             "conns": tk.StringVar(master=self.root), "state": tk.StringVar(master=self.root),
             "error": tk.StringVar(master=self.root),
+            "sha256": tk.StringVar(master=self.root),
         }
         rows = (("file", "details_file", "size", "details_size"),
                 ("folder", "details_folder", "progress", "details_progress"),
@@ -297,16 +553,28 @@ class MainWindow:
             ttk.Label(frame, textvariable=self._detail_vars[right_key]).grid(
                 row=index, column=3, sticky="w")
 
-        ttk.Label(frame, text=TEXT["details_error"]).grid(row=5, column=0, sticky="w",
+        # Expected checksum row (feature: checksum verification).  The pane shows the
+        # truncated digest - 64 hex characters do not fit a label.  There is no tooltip
+        # mechanism in this UI, and Copy SHA-256 is strictly better for a human anyway.
+        ttk.Label(frame, text=TEXT["details_sha"]).grid(row=5, column=0, sticky="w",
+                                                        padx=(0, 4))
+        ttk.Label(frame, textvariable=self._detail_vars["sha256"]).grid(
+            row=5, column=1, sticky="w", padx=(0, 18))
+        self._sha_copy_button = ttk.Button(frame, text=TEXT["details_sha_copy"],
+                                           command=self._copy_sha256)
+        self._sha_copy_button.grid(row=5, column=2, columnspan=2, sticky="w")
+        self._sha_copy_button.state(["disabled"])
+
+        ttk.Label(frame, text=TEXT["details_error"]).grid(row=6, column=0, sticky="w",
                                                           padx=(0, 4))
         ttk.Label(frame, textvariable=self._detail_vars["error"]).grid(
-            row=5, column=1, columnspan=3, sticky="w")
+            row=6, column=1, columnspan=3, sticky="w")
 
         self._progress_var = tk.DoubleVar(master=self.root, value=0.0)
         self.progressbar = ttk.Progressbar(
             frame, orient="horizontal", mode="determinate", maximum=100.0,
             variable=self._progress_var, style="Progressbar.Horizontal.TProgressbar")
-        self.progressbar.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.progressbar.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(6, 0))
 
     def _build_status_bar(self) -> None:
         self._status_var = tk.StringVar(master=self.root, value=TEXT["status_empty"])
@@ -332,9 +600,11 @@ class MainWindow:
                 speed=0.0, active_workers=0, elapsed=event.elapsed)
             self._show_message(TEXT["status_finished"].format(
                 name=presenters.name_label(event.path)))
+            self._notify_finished(event)
             self._sync_rows()
         elif isinstance(event, Failed):
             self._show_message(TEXT["status_failed"].format(message=event.message))
+            self._notify_failed(event)
             self._sync_rows()
         elif isinstance(event, StateChanged):
             if event.state == STATE_REMOVED:
@@ -345,6 +615,59 @@ class MainWindow:
             self._show_message(event.message)
         self._update_details()
         self._update_status()
+
+    # -- completion notifications --------------------------------------------
+
+    def _notify_finished(self, event: Finished) -> None:
+        """Sound + tray balloon for a finished download (best effort)."""
+        if not getattr(self.settings, "notify_on_finish", True):
+            return
+        name = presenters.name_label(event.path)
+        size = presenters.format_size(event.size)
+        _beep_finish()
+        _show_balloon_on_thread(
+            TEXT["notify_finished_title"],
+            TEXT["notify_finished"].format(name=name, size=size))
+
+    def _notify_failed(self, event: Failed) -> None:
+        """Sound + tray balloon for a failed download (best effort)."""
+        if not getattr(self.settings, "notify_on_finish", True):
+            return
+        _beep_finish()
+        _show_balloon_on_thread(
+            TEXT["notify_failed_title"],
+            TEXT["notify_failed"].format(message=event.message))
+
+    # -- queue-finish action -------------------------------------------------
+
+    def _maybe_queue_action(self) -> None:
+        """Fire the chosen queue-finish action once, when work goes busy->idle."""
+        action = getattr(self.settings, "on_queue_finish", "nothing")
+        if action == "nothing" or self._queue_action_done:
+            return
+        # The queue action is a convenience: never let it break the UI tick. Bail out if the
+        # controller has no readable snapshot (test doubles) or the read raises mid-shutdown.
+        lister = getattr(self.controller, "list", None)
+        if not callable(lister):
+            return
+        try:
+            views = lister()
+        except Exception:  # pragma: no cover - controller shutting down
+            return
+        if queue_is_busy(views):
+            self._queue_had_work = True
+            return
+        if not self._queue_had_work:
+            return
+        self._queue_action_done = True
+        note_key = ("queue_action_shutdown_note" if action == "shutdown"
+                    else "queue_action_sleep_note" if action == "sleep" else "")
+        if note_key:
+            self._show_message(TEXT[note_key])
+        if action == "quit":
+            self.close()
+        else:
+            _perform_queue_action(action)
 
     # -- table -------------------------------------------------------------
 
@@ -366,6 +689,13 @@ class MainWindow:
             percent = presenters.percent_text(downloaded, total)
             eta_text = TEXT["not_available"]
             speed_text = TEXT["not_available"]
+        # HLS/DASH segment counts, shown beside the percentage (feature: segment progress).
+        # Absent counts (every non-stream download) leave the cell exactly as before.
+        if live is not None:
+            segments = presenters.segments_text(getattr(live, "segments_done", None),
+                                                getattr(live, "segments_total", None))
+            if segments:
+                percent = f"{percent}  {segments}"
         return (
             presenters.name_label(view.path, view.name),
             presenters.format_size(view.size),
@@ -374,9 +704,17 @@ class MainWindow:
             presenters.connections_text(
                 live.active_workers if live is not None else 0, view.conns),
             eta_text,
-            presenters.state_label(view.state),
+            self._state_text(view),
             view.host or TEXT["not_available"],
         )
+
+    def _state_text(self, view: DownloadView) -> str:
+        """State column / details text; a queued row with a future start says when."""
+        if view.state == "queued":
+            scheduled = presenters.queued_start_label(getattr(view, "not_before", 0.0))
+            if scheduled:
+                return scheduled
+        return presenters.state_label(view.state)
 
     def _sync_rows(self) -> None:
         """Reconcile the Treeview with the controller snapshot (structure + values).
@@ -492,6 +830,7 @@ class MainWindow:
             self._detail_hint.configure(text=TEXT["details_none"])
             for variable in self._detail_vars.values():
                 variable.set(TEXT["not_available"])
+            self._sha_copy_button.state(["disabled"])
             self._progress_var.set(0.0)
             return
         self._detail_hint.configure(text="")
@@ -499,19 +838,32 @@ class MainWindow:
         downloaded = live.downloaded if live is not None else view.downloaded
         total = live.total if live is not None and live.total is not None else view.size
         speed = live.speed if live is not None else 0.0
+        progress_text = presenters.size_pair(downloaded, total)
+        if live is not None:
+            segments = presenters.segments_text(getattr(live, "segments_done", None),
+                                                getattr(live, "segments_total", None))
+            if segments:
+                progress_text = f"{progress_text}  {segments}"
         values = {
             "file": presenters.name_label(view.path, view.name),
             "folder": os.fspath(Path(view.path).parent),
             "size": presenters.format_size(view.size),
-            "progress": presenters.size_pair(downloaded, total),
+            "progress": progress_text,
             "speed": presenters.format_speed(speed),
             "eta": presenters.format_eta(presenters.eta_seconds(downloaded, total, speed)),
             "conns": str(view.conns),
-            "state": presenters.state_label(view.state),
+            "state": self._state_text(view),
             "error": view.error or "",
+            "sha256": (presenters.digest_text(getattr(view, "expected_sha256", None))
+                       or TEXT["not_available"]),
         }
         for key, value in values.items():
             self._detail_vars[key].set(value)
+        # The full digest of the FILE (not the expectation) is only computable once the
+        # file exists complete on disk, so copying is offered exactly for finished rows,
+        # and never while a computation is already in flight.
+        can_copy = view.state == "complete" and not self._sha_copy_busy
+        self._sha_copy_button.state(["!disabled"] if can_copy else ["disabled"])
         percent = 100.0 if view.state == "complete" else presenters.percent_value(
             downloaded, total)
         self._progress_var.set(percent)
@@ -535,7 +887,59 @@ class MainWindow:
             speed=presenters.format_speed(speed)))
         for variable in self._detail_vars.values():
             variable.set(TEXT["not_available"])
+        self._sha_copy_button.state(["disabled"])
         self._progress_var.set(0.0)
+
+    # -- copy SHA-256 (off the Tk thread) ------------------------------------
+
+    def _copy_sha256(self) -> None:
+        """Hash the selected finished file off the Tk thread, then copy it on this thread.
+
+        ``sha256_file`` reads the whole file: on a multi-gigabyte download a synchronous call
+        here would freeze the window for seconds.  The worker thread only hashes and posts a
+        tuple to ``self._sha_results`` (it never touches Tk); the clipboard write happens in
+        :meth:`_poll_sha_result`, on the Tk thread.
+        """
+        if self._closed or self._sha_copy_busy:
+            return
+        download_id = self._selected_id()
+        view = self._views.get(download_id) if download_id else None
+        if view is None or view.state != "complete" or not view.path:
+            return
+        self._sha_copy_busy = True
+        self._sha_copy_button.state(["disabled"])
+        self._show_message(TEXT["status_sha_copying"])
+        threading.Thread(target=_sha256_copy_worker, args=(view.path, self._sha_results),
+                         name=SHA_COPY_THREAD, daemon=True).start()
+        self._schedule_sha_poll()
+
+    def _schedule_sha_poll(self) -> None:
+        if not self._closed and self._sha_poll_id is None:
+            self._sha_poll_id = self.root.after(100, self._poll_sha_result)
+
+    def _poll_sha_result(self) -> None:
+        self._sha_poll_id = None
+        if self._closed:
+            return
+        try:
+            kind, payload = self._sha_results.get_nowait()
+        except queue.Empty:
+            self._schedule_sha_poll()
+            return
+        self._sha_copy_busy = False
+        if kind == "ok":
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(payload)
+            except tk.TclError as exc:  # pragma: no cover - clipboard is owned by us here
+                self._show_message(TEXT["status_sha_failed"].format(message=exc))
+            else:
+                self._show_message(TEXT["status_sha_copied"].format(
+                    digest=presenters.digest_text(payload)))
+        else:
+            self._show_message(TEXT["status_sha_failed"].format(message=payload))
+        # Let the row refresh re-arm (or keep down) the button from the view's state.
+        self._update_details()
 
     # -- status bar --------------------------------------------------------
 
@@ -577,8 +981,10 @@ class MainWindow:
             self._follow_system_theme()
             self._check_clipboard()
             self._sync_rows()
+            self._drain_add_results()
             self._update_details()
             self._update_status()
+            self._maybe_queue_action()
         finally:
             # An auto-mode install deferred behind a busy queue retries on every tick.
             if self.settings.auto_update == "auto":
@@ -832,17 +1238,143 @@ class MainWindow:
 
     def _on_add(self, initial_url: str = "") -> None:
         dialog = AddDialog(self.root, default_folder=self.settings.default_folder,
-                           max_conns=self.settings.max_conns, initial_url=initial_url)
+                           max_conns=self.settings.max_conns, initial_url=initial_url,
+                           auto_organise=self.settings.auto_organise)
         self.root.wait_window(dialog.window)
         if self._closed:
             return
         if dialog.result is None:
             return
+        self._apply_add_result(dialog.result)
+
+    def _apply_add_result(self, result: dict[str, object]) -> None:
+        """Dispatch one dialog result; a batch (``"urls"``) goes to add_many.
+
+        Split out of :meth:`_on_add` so the routing and the summary message are testable
+        without a modal dialog.  A single ``"url"`` result follows exactly the same call
+        and error handling as before.
+        """
+        if "urls" in result:
+            urls = [str(url) for url in result["urls"]]  # type: ignore[union-attr]
+            batch = {key: value for key, value in result.items() if key != "urls"}
+            try:
+                reports = self.controller.add_many(urls, **batch)
+            except (ValueError, RuntimeError) as exc:
+                messagebox.showerror(TEXT["error_title"],
+                                     TEXT["add_rejected"].format(message=exc),
+                                     parent=self.root)
+                return
+            self._show_message(self._batch_summary(reports))
+            self._sync_rows()
+            self._drain_add_results()
+            return
         try:
-            self.controller.add(**dialog.result)
+            self.controller.add(**result)
         except ValueError as exc:
             messagebox.showerror(TEXT["error_title"],
                                  TEXT["add_rejected"].format(message=exc), parent=self.root)
+
+    @staticmethod
+    def _batch_summary(reports: list[AddResult]) -> str:
+        """One honest line per batch: what was queued and why anything was not."""
+        added = sum(1 for report in reports if report.kind == "added")
+        bad = [report for report in reports if report.kind == "bad"]
+        truncated = [report for report in reports if report.kind == "truncated"]
+        message = TEXT["add_batch_summary"].format(added=added,
+                                                   skipped=len(bad) + len(truncated))
+        if bad:
+            message += TEXT["add_batch_skipped_reason"].format(
+                reason=bad[0].reason or bad[0].url or bad[0].kind)
+        if truncated:
+            message += " " + TEXT["add_batch_too_many"].format(max=MAX_BATCH)
+        return message
+
+    def _drain_add_results(self) -> None:
+        """Surface add-path notices: highlight duplicated rows and say so in the status bar."""
+        if self._closed:
+            return
+        try:
+            results = self.controller.take_add_results()
+        except Exception:  # pragma: no cover - controller shutting down mid-tick
+            return
+        duplicates = [result for result in results
+                      if result.kind == "duplicate" and result.download_id]
+        if not duplicates:
+            return
+        for result in duplicates:
+            self._highlight_download(result.download_id)
+        last = duplicates[-1]
+        view = self._views.get(last.download_id)
+        name = view.name if view is not None else (last.url or last.download_id)
+        self._show_message(TEXT["add_duplicate"].format(name=name))
+
+    def _highlight_download(self, download_id: str | None) -> None:
+        """Select and reveal a row if it exists (a filtered row stays silently untargeted)."""
+        if not download_id or not self.tree.exists(download_id):
+            return
+        self.tree.selection_set(download_id)
+        self.tree.see(download_id)
+
+    # -- row context menu ----------------------------------------------------
+
+    def _on_right_click(self, event: tk.Event) -> str | None:
+        """Right-click on the table: the row under the pointer becomes the menu target."""
+        if self._closed:
+            return None
+        iid = self.tree.identify_row(event.y)
+        self._menu_row = iid or None
+        if iid and iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        self._configure_menu()
+        if iid:
+            self._row_menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _configure_menu(self) -> None:
+        view = self._views.get(self._menu_row) if self._menu_row else None
+        for action, item_index in self._menu_indices.items():
+            enabled = _menu_state(action, view)
+            self._row_menu.entryconfigure(item_index,
+                                          state="normal" if enabled else "disabled")
+
+    def _run_menu_action(self, action: str) -> None:
+        download_id = self._menu_row
+        if download_id is None:
+            return
+        view = self._views.get(download_id)
+        if not _menu_state(action, view):
+            return  # a disabled item never acts, even if its command fires
+        try:
+            if action == "start_now":
+                self.controller.start_now(download_id)
+            elif action == "move_up":
+                self.controller.move(download_id, -1)
+            elif action == "move_down":
+                self.controller.move(download_id, 1)
+            elif action == "retry":
+                self.controller.retry(download_id)
+            elif action == "show_error":
+                self._show_row_error(download_id)
+                return
+        except Exception as exc:  # surfaced like the toolbar batch path, never raises to Tk
+            self._show_message(TEXT["batch_rejected"].format(
+                action=TEXT[f"action_{action}"], message=exc))
+            return
+        self._sync_rows()
+
+    def _show_row_error(self, download_id: str) -> None:
+        """Select the row, refresh the details pane, and echo the failure reason.
+
+        The stored error was scrubbed on the controller thread, so whatever reaches here
+        can already not carry a proxy password.
+        """
+        self._highlight_download(download_id)
+        self._update_details()
+        view = self._views.get(download_id)
+        if view is None or not view.error:
+            self._show_message(TEXT["error_no_message"])
+            return
+        self._show_message(view.error)
 
     def _on_pause(self) -> None:
         self._apply_to_selection("pause", ("active", "queued"), "toolbar_pause")
@@ -919,7 +1451,12 @@ class MainWindow:
                                  TEXT["settings_rejected"].format(message=exc),
                                  parent=self.root)
             return
+        old_queue_action = getattr(self.settings, "on_queue_finish", "nothing")
         self.settings = dialog.result
+        if self.settings.on_queue_finish != old_queue_action:
+            # Re-arm so a freshly-chosen queue-finish action can take effect even if the
+            # queue happened to be idle at the moment it was chosen.
+            self._queue_action_done = False
         self._api_callback.set_default_folder(self.settings.default_folder)
         self.theme = apply_theme(self.root, self.settings.theme)
         self._configure_tags()
@@ -1006,7 +1543,7 @@ class MainWindow:
         if self._api is not None:
             api, self._api = self._api, None
             attempt(api.stop)
-        for attr in ("_refresh_id", "_update_poll_id", "_clipboard_after_id"):
+        for attr in ("_refresh_id", "_update_poll_id", "_clipboard_after_id", "_sha_poll_id"):
             callback_id = getattr(self, attr)
             setattr(self, attr, None)
             if callback_id is not None:

@@ -50,3 +50,7 @@ cookies.txt
 .opencode/
 AGENTS.md
 
+# Build transcripts and ad-hoc debug scripts - never published
+build-log.txt
+scratch_*.py
+

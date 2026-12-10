@@ -2,6 +2,63 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.1 — 2026-12-10
+
+### Added
+- **Download speed limit in Settings.** Cap the total rate in kB/s (0 means unlimited). The limit
+  applies to every download, segmented and single-stream, and is stored in the engine as bytes per
+  second. A hand-edited or corrupt value is clamped back into range on load.
+- **Finish notifications.** When a download completes or fails, play the Windows notification sound
+  and show a tray balloon naming the file and its size. Turn this off in Settings if you prefer
+  silence.
+- **When the queue finishes.** Choose what happens once every queued download has drained: nothing,
+  put the PC to sleep, shut it down (with a 30 second grace period), or quit the app. The action
+  runs only when the queue empties — never for a queue that was already idle at launch.
+- **Batch URL paste.** Tick "Multiple URLs (one per line)" in the Add download dialog and paste a
+  whole list: each valid line is queued in order, blank lines are ignored, bad lines are reported,
+  and batches over 200 URLs are truncated with a note. One summary line says what was added and
+  what was skipped.
+- **Duplicate URLs are visible.** Adding a URL that is already queued, downloading, or paused now
+  selects that row and says so in the status bar instead of silently ignoring the request.
+- **Queue control from the row menu.** Right-click any row: Start now jumps a queued or paused
+  download to the front of the queue (pausing the newest active download when the slots are full),
+  and Move up / Move down reorder queued items. Actions that do not apply to the row are greyed
+  out and inert.
+- **Retry now.** A failed or canceled download can be re-queued from the row menu; the old error
+  is cleared when it goes back into the queue.
+- **Visible failure reason.** Right-click → Show error on a failed row selects it, fills the
+  details pane, and prints the reason in the status bar. Failure messages are scrubbed of the
+  proxy password before they are stored or displayed.
+- **Per-host request profiles.** Settings can store a referer, user agent and cookies for a host;
+  a domain profile also matches its subdomains (the longest matching suffix wins). Downloads and
+  the initial probe send the profile headers automatically. Cookie strings are DPAPI-encrypted in
+  the settings file — never plaintext on disk — and masked in the dialog.
+- **Auto-organise downloads.** A Settings checkbox sorts new downloads into `Video`, `Audio`,
+  `Archives`, `Documents`, `Programs` or `Other` subfolders of the chosen folder, decided once by
+  the final file's extension; in-flight and resumed downloads never move.
+- **Start-at scheduling.** The Add dialog accepts a start time (`YYYY-MM-DD HH:MM` or `HH:MM`);
+  a queued download waits until then without holding a slot, its row shows "Queued (starts ...)"
+  and Start now overrides it. The schedule is stored with the download, so restarting the app
+  restores waiting items with their start times still in force; Start now clears the stored value
+  as well, so a jump-to-front never re-arms after a restart.
+- **Segment progress for HLS/DASH streams.** Video/audio stream downloads show `12/48 segments`
+  beside the percentage in the row and the details pane, so an unknown total size no longer means
+  no visible progress.
+- **HLS and DASH stream downloads.** Point the app at an `.m3u8` playlist or a `.mpd` manifest and
+  it fetches the segments in parallel into a single file: `.ts` for HLS (and DASH MPEG-TS), `.mp4`
+  for DASH fragmented-MP4. Encrypted (AES-128) streams, live broadcasts, and anything that would
+  need audio/video muxing are refused with a plain sentence rather than written out broken.
+- **Optional SHA-256 verification.** The Add dialog takes an expected SHA-256 — a bare digest, a
+  `sha256:` tag, or a whole `sha256sum` line, all normalised to the same form. When a download that
+  carries one finishes, the file is hashed and compared: a match completes it, a mismatch marks the
+  download failed and names the expected and actual digests, **without deleting the file** — you
+  decide what to do with a file that hashed wrong. The details pane shows the expected value with a
+  **Copy SHA-256** button that computes the real digest of the finished file off the UI thread.
+- **Extension capture rules.** The browser extension now runs in one of three modes: take every
+  download, apply per-type rules, or off. In per-type mode you choose take, ask, or leave it to the
+  browser for each file extension, and any type you have not listed is left to the browser. An
+  extension that was never configured behaves exactly as it did before.
+
 ## 0.6.0 — 2026-12-09
 
 ### Added

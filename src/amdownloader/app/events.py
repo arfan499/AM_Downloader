@@ -21,6 +21,10 @@ class Progress:
     speed: float
     active_workers: int = 0
     elapsed: float = 0.0
+    # Segment counts for VOD stream (HLS/DASH) downloads; None otherwise.
+    # Additive: existing producers and consumers are unaffected.
+    segments_done: int | None = None
+    segments_total: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

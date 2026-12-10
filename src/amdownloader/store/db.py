@@ -16,7 +16,16 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# Columns that migrations add to the ``downloads`` table, in the order each migration
+# introduced them.  The ``CREATE TABLE`` below already carries the full v2 set, so this
+# list only drives ``ALTER TABLE`` for databases that were created before a given version.
+#   v1 -> v2 (checksum + scheduled-start feature): expected_sha256, not_before
+_MIGRATION_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("expected_sha256", "TEXT"),
+    ("not_before", "TEXT"),
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS downloads(
@@ -25,6 +34,7 @@ CREATE TABLE IF NOT EXISTS downloads(
   state TEXT NOT NULL,
   conns INTEGER NOT NULL, total_bytes INTEGER NOT NULL DEFAULT 0,
   error TEXT, referer TEXT, user_agent TEXT,
+  expected_sha256 TEXT, not_before TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS segments(
@@ -75,7 +85,42 @@ class Database:
     def init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def _migrate(self) -> None:
+        """Bring a pre-v2 database up to :data:`SCHEMA_VERSION` without losing rows.
+
+        ``SCHEMA`` uses ``CREATE TABLE IF NOT EXISTS`` so a fresh database already has the
+        v2 columns (``PRAGMA user_version`` is 0, but ``table_info`` shows them present); a
+        v1 database is missing them and must be altered.  We therefore never recreate or
+        drop anything: we read the stored version, and only when it is below the target do
+        we add the *missing* columns, re-checking ``table_info`` so a fresh v2 file is never
+        altered twice.
+
+        The connection runs with ``isolation_level=None`` (autocommit).  Rather than open an
+        explicit transaction around ``ALTER TABLE`` — which SQLite permits but which is
+        awkward because :meth:`executescript` has already committed the ``CREATE`` — the
+        migration is a short sequence of individually autocommitted statements executed
+        inside the instance lock.  Each ``ADD COLUMN`` commits on its own, so an interrupted
+        migration is recoverable: the next open re-reads ``table_info`` and adds only what is
+        still absent.  Added columns are nullable with no default, so every existing row
+        keeps its values and simply reads ``NULL`` for the new fields.
+        """
+        row = self._conn.execute("PRAGMA user_version").fetchone()
+        version = int(row[0]) if row is not None else 0
+        if version >= SCHEMA_VERSION:
+            return
+        table = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='downloads'"
+        ).fetchone()
+        if table is None:
+            # No downloads table at all: nothing to migrate (SCHEMA just created it fresh).
+            return
+        existing = {r[1] for r in self._conn.execute("PRAGMA table_info(downloads)")}
+        for name, sql_type in _MIGRATION_ADDED_COLUMNS:
+            if name not in existing:
+                self._conn.execute(f"ALTER TABLE downloads ADD COLUMN {name} {sql_type}")
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
         with self._lock:

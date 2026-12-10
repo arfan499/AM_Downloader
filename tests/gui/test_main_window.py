@@ -14,13 +14,17 @@ from pathlib import Path
 from tests.support import ServerTestCase
 from amdownloader import __version__
 from amdownloader.app import update as update_mod
-from amdownloader.app.controller import DownloadController, DownloadView
-from amdownloader.app.events import EventBus, Progress
+from amdownloader.app.controller import AddResult, DownloadController, DownloadView
+from amdownloader.app.events import EventBus, Progress, Finished, Failed
 from amdownloader.app.settings import Settings
+from amdownloader.ui.add_dialog import AddDialog, parse_url_block
+from amdownloader.ui import presenters
+from amdownloader.util.hashutil import normalise_digest
 from amdownloader.ui.main_window import MainWindow
 from amdownloader.ui.main_window import _ApiAddCallback
 from amdownloader.ui.main_window import (AUTO_PROGRESS_INTERVAL_S, AUTO_UPDATE_THREAD,
-                                         _auto_update_worker, queue_is_busy)
+                                         _auto_update_worker, _menu_state, MENU_ACTIONS,
+                                         queue_is_busy)
 from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.strings import TEXT
 from amdownloader.util.paths import appdata_dir
@@ -89,6 +93,15 @@ class _FakeRows:
 class MainWindowTests(ServerTestCase):
     def setUp(self):
         super().setUp()
+        # Completion notifications must never beep, thread-spawn, or run a power action in this
+        # suite. The real download tests below reach the Finished path for real, so silence the
+        # three module hooks every notification touches; individual tests assert on these mocks.
+        for attr, target in (("beep", "_beep_finish"),
+                             ("balloon", "_show_balloon_on_thread"),
+                             ("queue_action", "_perform_queue_action")):
+            patcher = patch(f"amdownloader.ui.main_window.{target}")
+            setattr(self, attr, patcher.start())
+            self.addCleanup(patcher.stop)
         self._orig_check = update_mod.check
         update_mod.check = lambda timeout=10.0, **kwargs: None
         self.addCleanup(setattr, update_mod, "check", self._orig_check)
@@ -712,6 +725,74 @@ class MainWindowTests(ServerTestCase):
         self.window._update_status()
         self.assertNotIn("update", self.window._status_var.get().lower())
 
+    # -- v0.6.1: completion notifications and queue-finish action ------------
+
+    def test_finished_beeps_once_when_notify_on(self):
+        self.window.settings.notify_on_finish = True
+        self.beep.reset_mock()
+        self.balloon.reset_mock()
+        event = Finished(download_id="x", path=str(self.tmp / "file.bin"), size=2048,
+                         sha256="0" * 64, elapsed=1.5)
+        self.window.handle_event(event)
+        self.assertEqual(self.beep.call_count, 1, "a finished download was not announced")
+        self.assertEqual(self.balloon.call_count, 1)
+
+    def test_finished_is_silent_when_notify_off(self):
+        self.window.settings.notify_on_finish = False
+        self.beep.reset_mock()
+        self.balloon.reset_mock()
+        event = Finished(download_id="x", path=str(self.tmp / "file.bin"), size=2048,
+                         sha256="0" * 64, elapsed=1.5)
+        self.window.handle_event(event)
+        self.assertEqual(self.beep.call_count, 0, "notify off still beeped")
+        self.assertEqual(self.balloon.call_count, 0)
+
+    def test_failed_beeps_when_notify_on(self):
+        self.window.settings.notify_on_finish = True
+        self.beep.reset_mock()
+        self.balloon.reset_mock()
+        self.window.handle_event(Failed(download_id="x", message="boom"))
+        self.assertEqual(self.beep.call_count, 1)
+        self.assertEqual(self.balloon.call_count, 1)
+
+    def test_queue_finish_quit_fires_exactly_once_across_idle_ticks(self):
+        self.window.settings.on_queue_finish = "quit"
+        self.window._queue_had_work = True
+        self.window._queue_action_done = False
+        close = patch.object(self.window, "close")
+        close_mock = close.start()
+        self.addCleanup(close.stop)
+        # The real controller is idle here (no downloads added), so every tick is post-drain.
+        for _ in range(5):
+            self.window._maybe_queue_action()
+        self.assertEqual(close_mock.call_count, 1,
+                         "the queue-finish quit action did not fire exactly once")
+        self.assertTrue(self.window._queue_action_done)
+
+    def test_queue_finish_does_not_fire_for_a_queue_that_never_had_work(self):
+        # A machine that starts with an empty queue must never auto-quit on first idle tick.
+        self.window.settings.on_queue_finish = "quit"
+        self.window._queue_had_work = False
+        self.window._queue_action_done = False
+        close = patch.object(self.window, "close")
+        close_mock = close.start()
+        self.addCleanup(close.stop)
+        self.window._maybe_queue_action()
+        self.assertEqual(close_mock.call_count, 0,
+                         "an empty-never-busy queue triggered the finish action")
+        self.assertFalse(self.window._queue_action_done)
+
+    def test_queue_finish_runs_the_machine_action_once(self):
+        self.window.settings.on_queue_finish = "sleep"
+        self.window._queue_had_work = True
+        self.window._queue_action_done = False
+        self.queue_action.reset_mock()
+        for _ in range(4):
+            self.window._maybe_queue_action()
+        self.assertEqual(self.queue_action.call_count, 1,
+                         "the sleep action ran more than once across ticks")
+        self.queue_action.assert_called_once_with("sleep")
+
     def test_settings_dialog_round_trips(self):
         dialog = SettingsDialog(self.root, self.settings)
         dialog._folder_var.set(str(self.tmp / "other"))
@@ -1174,6 +1255,328 @@ class MainWindowTests(ServerTestCase):
         self.assertFalse(self._enabled("toolbar_remove"))
         self.assertNotIn("b", self.window._live,
                          "a row gone from the controller kept its progress sample")
+
+
+    # -- batch paste, duplicates, row context menu --------------------------
+
+    def test_parse_url_block_splits_valid_lines(self):
+        text = "https://example.com/a.bin\nnot a url\n\n  https://example.com/b.bin  \n"
+        urls, skipped, truncated = parse_url_block(text)
+        self.assertEqual(urls, ["https://example.com/a.bin", "https://example.com/b.bin"])
+        self.assertEqual([line for line, _reason in skipped], ["not a url"])
+        self.assertFalse(truncated)
+        many = [f"https://example.com/c{i}.bin" for i in range(205)]
+        urls, _skipped, truncated = parse_url_block("\n".join(many))
+        self.assertEqual(len(urls), 200)
+        self.assertTrue(truncated)
+
+    def test_batch_result_reaches_add_many_once_with_a_summary(self):
+        calls = []
+
+        def fake_add_many(urls, **kwargs):
+            calls.append((list(urls), kwargs))
+            return [AddResult("added", None, urls[0]),
+                    AddResult("bad", None, "nope", "URL must use http or https")]
+
+        with patch.object(self.controller, "add_many", side_effect=fake_add_many):
+            self.window._apply_add_result({
+                "urls": ["https://example.com/a.bin", "nope"],
+                "folder": str(self.tmp), "filename": None, "conns": 4})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["https://example.com/a.bin", "nope"])
+        self.assertEqual(calls[0][1], {"folder": str(self.tmp), "filename": None, "conns": 4})
+        self.assertIn("1 added, 1 skipped", self.window._message)
+        self.assertIn("http", self.window._message)
+
+    def test_single_url_result_still_routes_to_add(self):
+        with patch.object(self.controller, "add") as add:
+            self.window._apply_add_result({
+                "url": "https://example.com/one.bin",
+                "folder": str(self.tmp), "filename": "one.bin", "conns": 4})
+        add.assert_called_once_with(url="https://example.com/one.bin", folder=str(self.tmp),
+                                    filename="one.bin", conns=4)
+
+    def test_duplicate_notice_highlights_the_row_and_says_so(self):
+        self._use_fake_rows(self._view("dup1", "active"))
+        self.window._sync_rows()
+        notice = AddResult("duplicate", "dup1", "https://example.com/dup1.bin")
+        with patch.object(self.controller, "take_add_results", return_value=[notice]):
+            self.window._drain_add_results()
+        self.assertIn("dup1", self.window.tree.selection())
+        self.assertIn("Already in the list", self.window._message)
+        self.assertIn("dup1.bin", self.window._message)
+
+    def test_periodic_tick_surfaces_pending_duplicates(self):
+        self._use_fake_rows(self._view("dup2", "queued"))
+        notice = AddResult("duplicate", "dup2", "https://example.com/dup2.bin")
+        with patch.object(self.controller, "take_add_results", return_value=[notice]):
+            self.window._periodic()
+        self.assertIn("dup2", self.window.tree.selection())
+        self.assertIn("Already in the list", self.window._message)
+
+    def test_menu_state_truth_table(self):
+        cases = {
+            "queued":   {"start_now": True, "move_up": True, "move_down": True,
+                         "retry": False, "show_error": False},
+            "active":   {"start_now": False, "move_up": False, "move_down": False,
+                         "retry": False, "show_error": False},
+            "paused":   {"start_now": True, "move_up": False, "move_down": False,
+                         "retry": False, "show_error": False},
+            "failed":   {"start_now": False, "move_up": False, "move_down": False,
+                         "retry": True, "show_error": False},
+            "canceled": {"start_now": False, "move_up": False, "move_down": False,
+                         "retry": True, "show_error": False},
+            "complete": {"start_now": False, "move_up": False, "move_down": False,
+                         "retry": False, "show_error": False},
+        }
+        self.assertEqual(set(MENU_ACTIONS),
+                         {action for per_state in cases.values() for action in per_state})
+        for state, expected in cases.items():
+            view = self._view("v", state)
+            for action, want in expected.items():
+                self.assertEqual(_menu_state(action, view), want,
+                                 f"{action} on a {state} row")
+        for action in MENU_ACTIONS:
+            self.assertFalse(_menu_state(action, None), f"{action} with no row")
+        with_error = replace(self._view("v", "failed"), error="403 forbidden")
+        self.assertTrue(_menu_state("show_error", with_error))
+
+    def test_menu_actions_only_fire_for_the_enabled_states(self):
+        self._use_fake_rows(self._view("a", "active"), self._view("q", "queued"))
+        self.window._sync_rows()
+        commands = []
+        with patch.object(self.controller, "start_now",
+                          side_effect=lambda i: commands.append(("start", i))), \
+                patch.object(self.controller, "move",
+                             side_effect=lambda i, d: commands.append(("move", i, d))):
+            self.window._menu_row = "q"
+            self.window._run_menu_action("start_now")
+            self.window._run_menu_action("move_up")
+            self.window._run_menu_action("move_down")
+            # The active row is a disabled target: nothing may be commanded for it.
+            self.window._menu_row = "a"
+            self.window._run_menu_action("start_now")
+            self.window._run_menu_action("move_up")
+        self.assertEqual(commands, [("start", "q"), ("move", "q", -1), ("move", "q", 1)])
+
+    def test_show_row_error_surfaces_the_failure_reason(self):
+        self._use_fake_rows(self._view("f", "failed"))
+        self.window._sync_rows()
+        self.window._views["f"] = replace(self.window._views["f"], error="proxy refused")
+        self.window._menu_row = "f"
+        self.window._run_menu_action("show_error")
+        self.assertIn("proxy refused", self.window._message)
+        self.assertEqual(self.window._detail_vars["error"].get(), "proxy refused")
+        self.assertIn("f", self.window.tree.selection())
+
+    def test_show_row_error_without_a_message_states_so(self):
+        self._use_fake_rows(self._view("f", "failed"))
+        self.window._sync_rows()
+        # _run_menu_action refuses show_error on a row with no stored error (the item is
+        # greyed), so the no-message fallback is exercised on the direct call path.
+        self.window._show_row_error("f")
+        self.assertIn("No error recorded", self.window._message)
+
+    # -- v0.6.1: segment progress, start-at label, start_at routing -----------
+
+    def test_segment_counts_show_in_row_and_details(self):
+        self._use_fake_rows(self._view("s", "active", size=0))
+        self.window._live["s"] = Progress(download_id="s", downloaded=120, total=None,
+                                          speed=1024, active_workers=1,
+                                          segments_done=12, segments_total=48)
+        self.window._sync_rows()
+        values = self.window.tree.item("s", "values")
+        self.assertIn("12/48 segments", str(values[2]), values)
+        self.window.tree.selection_set(("s",))
+        self.window._update_details()
+        self.assertIn("12/48 segments", self.window._detail_vars["progress"].get())
+
+    def test_no_segment_text_without_counts(self):
+        self._use_fake_rows(self._view("p", "active", size=0))
+        self.window._live["p"] = Progress(download_id="p", downloaded=120, total=None,
+                                          speed=1024, active_workers=1)
+        self.window._sync_rows()
+        values = self.window.tree.item("p", "values")
+        self.assertNotIn("segments", str(values[2]), values)
+        self.window.tree.selection_set(("p",))
+        self.window._update_details()
+        self.assertNotIn("segments", self.window._detail_vars["progress"].get())
+
+    def test_queued_row_with_a_future_start_shows_the_starts_label(self):
+        future = time.time() + 2 * 3600
+        self._use_fake_rows(replace(self._view("z", "queued"), not_before=future))
+        self.window._sync_rows()
+        values = self.window.tree.item("z", "values")
+        expected = TEXT["queued_starts_at"].format(time=time.strftime(
+            "%H:%M" if time.localtime(future)[:3] == time.localtime()[:3]
+            else "%Y-%m-%d %H:%M", time.localtime(future)))
+        self.assertEqual(str(values[6]), expected, values)
+        self.window.tree.selection_set(("z",))
+        self.window._update_details()
+        self.assertEqual(self.window._detail_vars["state"].get(), expected)
+
+    def test_queued_row_with_a_passed_start_just_says_queued(self):
+        self._use_fake_rows(replace(self._view("d", "queued"),
+                                    not_before=time.time() - 60))
+        self.window._sync_rows()
+        values = self.window.tree.item("d", "values")
+        self.assertNotIn("starts", str(values[6]), values)
+        self.assertEqual(str(values[6]).lower(), "queued")
+
+    def test_start_at_reaches_add_and_add_many(self):
+        future = time.time() + 600
+        with patch.object(self.controller, "add") as add:
+            self.window._apply_add_result({
+                "url": "https://example.com/late.bin", "folder": str(self.tmp),
+                "filename": None, "conns": 4, "start_at": future})
+        add.assert_called_once_with(url="https://example.com/late.bin",
+                                    folder=str(self.tmp), filename=None, conns=4,
+                                    start_at=future)
+        with patch.object(self.controller, "add_many", return_value=[]) as add_many:
+            self.window._apply_add_result({
+                "urls": ["https://example.com/b1.bin"], "folder": str(self.tmp),
+                "filename": None, "conns": 4, "start_at": future})
+        add_many.assert_called_once_with(
+            ["https://example.com/b1.bin"], folder=str(self.tmp),
+            filename=None, conns=4, start_at=future)
+
+
+    # -- checksum feature: add dialog + details pane + copy SHA-256 ----------
+
+    def _close_dialog(self, dialog):
+        """Best-effort teardown for a modal AddDialog left open by a test."""
+        try:
+            if dialog.window.winfo_exists():
+                try:
+                    dialog.window.grab_release()
+                except tk.TclError:
+                    pass
+                dialog.window.destroy()
+        except tk.TclError:
+            pass
+
+    def test_add_dialog_normalises_expected_sha256(self):
+        """A sha256sum-style line is reduced to a bare 64-char lowercase hex digest."""
+        digest = "a" * 63 + "b"
+        dialog = AddDialog(self.root, default_folder=str(self.tmp), max_conns=6)
+        self.addCleanup(self._close_dialog, dialog)
+        dialog._url_var.set("https://example.com/file.bin")
+        dialog._folder_var.set(str(self.tmp))
+        dialog._sha_var.set(f"{digest}  file.bin")  # text-mode sha256sum line
+        dialog._on_ok()
+        self.assertIsNotNone(dialog.result)
+        self.assertIn("expected_sha256", dialog.result)
+        stored = dialog.result["expected_sha256"]
+        self.assertEqual(stored, digest)
+        self.assertEqual(stored, normalise_digest(f"{digest}  file.bin"))
+        self.assertRegex(stored, r"^[0-9a-f]{64}$")
+        self.assertFalse(dialog.window.winfo_exists(), "OK must close the dialog")
+
+    def test_add_dialog_blocks_ok_on_malformed_expected_sha256(self):
+        """A bad checksum keeps the dialog open, leaves result None, shows the inline error."""
+        dialog = AddDialog(self.root, default_folder=str(self.tmp), max_conns=6)
+        self.addCleanup(self._close_dialog, dialog)
+        dialog._url_var.set("https://example.com/file.bin")
+        dialog._folder_var.set(str(self.tmp))
+        dialog._sha_var.set("zzz-not-a-valid-checksum")
+        dialog._on_ok()
+        self.assertIsNone(dialog.result, "a malformed digest must not produce a result")
+        self.assertTrue(dialog.window.winfo_exists(),
+                        "the dialog must stay open when the checksum is rejected")
+        self.assertEqual(dialog._error_var.get(), TEXT["add_expected_bad"])
+
+    def test_add_dialog_blank_expected_sha256_stores_none(self):
+        """Blank means no verification: the code stores None (not an empty string)."""
+        dialog = AddDialog(self.root, default_folder=str(self.tmp), max_conns=6)
+        self.addCleanup(self._close_dialog, dialog)
+        dialog._url_var.set("https://example.com/file.bin")
+        dialog._folder_var.set(str(self.tmp))
+        dialog._sha_var.set("")
+        dialog._on_ok()
+        self.assertIsNotNone(dialog.result)
+        self.assertIn("expected_sha256", dialog.result)
+        self.assertIsNone(dialog.result["expected_sha256"])
+
+    def test_details_pane_shows_truncated_expected_sha256(self):
+        """A complete row with an expected digest shows presenters.digest_text of it."""
+        digest = "f" * 64
+        view = replace(self._view("d", "complete"), expected_sha256=digest)
+        self._use_fake_rows(view)
+        self.window._sync_rows()
+        self.window.tree.selection_set(("d",))
+        self.window._update_details()
+        shown = self.window._detail_vars["sha256"].get()
+        self.assertEqual(shown, presenters.digest_text(digest))
+        self.assertEqual(shown, "f" * 12 + "…")
+
+    def test_details_pane_shows_placeholder_without_expected_sha256(self):
+        """No expected digest on the record: the row reads the not-available placeholder."""
+        self._use_fake_rows(self._view("d", "complete"))  # expected_sha256 defaults to None
+        self.window._sync_rows()
+        self.window.tree.selection_set(("d",))
+        self.window._update_details()
+        self.assertEqual(self.window._detail_vars["sha256"].get(), TEXT["not_available"])
+
+    def test_copy_sha_button_enabled_only_for_complete_rows(self):
+        """Copy SHA-256 stays disabled for an in-flight row and arms once complete."""
+        self._use_fake_rows(self._view("a", "active"), self._view("d", "complete"))
+        self.window._sync_rows()
+        self.window.tree.selection_set(("a",))
+        self.window._update_details()
+        self.assertIn("disabled", self.window._sha_copy_button.state(),
+                      "Copy SHA-256 must be disabled before the file is complete")
+        self.window.tree.selection_set(("d",))
+        self.window._update_details()
+        self.assertNotIn("disabled", self.window._sha_copy_button.state(),
+                         "Copy SHA-256 must be enabled for a finished download")
+
+    def test_copy_sha256_hashes_off_thread_and_copies_to_clipboard(self):
+        """The button hashes off the Tk thread; the result lands on the clipboard on it."""
+        digest = "c" * 64
+        self._use_fake_rows(self._view("d", "complete"))
+        self.window._sync_rows()
+        self.window.tree.selection_set(("d",))
+        self.window._update_details()
+        with patch("amdownloader.ui.main_window.sha256_file", return_value=digest) as hasher:
+            self.window._copy_sha256()
+            self.assertTrue(self.window._sha_copy_busy,
+                            "the copy path must mark itself busy while hashing")
+            self.assertIn("disabled", self.window._sha_copy_button.state(),
+                          "the button must stay disabled while a computation is in flight")
+            self.assertIsNotNone(self.window._sha_poll_id,
+                                 "starting the copy must arm the poll timer")
+            self.assertTrue(self._wait_for(lambda: not self.window._sha_copy_busy, seconds=5.0),
+                            "the SHA-256 result never reached the Tk thread")
+        hasher.assert_called_once()
+        self.assertEqual(self.window.root.clipboard_get(), digest)
+        self.assertIn(presenters.digest_text(digest), self.window._message)
+        self.assertNotIn("disabled", self.window._sha_copy_button.state(),
+                         "the button was not re-armed after a successful copy")
+
+    def test_close_cancels_pending_sha_poll(self):
+        """close() after_cancel()s a live SHA poll so it can never fire on a dead widget."""
+        digest = "d" * 64
+        self._use_fake_rows(self._view("d", "complete"))
+        self.window._sync_rows()
+        self.window.tree.selection_set(("d",))
+        self.window._update_details()
+        cancelled = []
+        original_cancel = self.window.root.after_cancel
+
+        def recording_cancel(callback_id):
+            cancelled.append(callback_id)
+            return original_cancel(callback_id)
+
+        with patch("amdownloader.ui.main_window.sha256_file", return_value=digest):
+            self.window._copy_sha256()
+            poll_id = self.window._sha_poll_id
+            self.assertIsNotNone(poll_id, "no poll timer armed to cancel on close")
+            # No root.update() here: the poll must still be pending when close() runs.
+            with patch.object(self.window.root, "after_cancel", side_effect=recording_cancel):
+                self.window.close()
+        self.assertIsNone(self.window._sha_poll_id, "close must clear the stored poll id")
+        self.assertIn(poll_id, cancelled,
+                      "close did not after_cancel the SHA-256 poll timer")
 
 
 class QueueBusyTests(unittest.TestCase):

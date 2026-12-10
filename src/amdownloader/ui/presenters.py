@@ -7,10 +7,11 @@ unknown ETA) are testable without a display.
 
 from __future__ import annotations
 
+import time
 import urllib.parse
 from pathlib import Path
 
-from amdownloader.ui.strings import STATE_LABELS
+from amdownloader.ui.strings import STATE_LABELS, TEXT
 
 _UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
 UNKNOWN_SIZE = "?"
@@ -130,12 +131,55 @@ def connections_text(active: int, configured: int) -> str:
     return f"{active}/{configured}"
 
 
+def segments_text(segments_done: int | None, segments_total: int | None) -> str | None:
+    """``12/48 segments`` for a stream download; None when the counts are absent or nonsense."""
+    if segments_done is None or segments_total is None:
+        return None
+    try:
+        done = max(0, int(segments_done))
+        total = int(segments_total)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return TEXT["segments_progress"].format(done=done, total=total)
+
+
+def digest_text(value: str | None, keep: int = 12) -> str:
+    """Short, human-readable form of a hex digest for the details pane; "" when absent.
+
+    A 64-character wall of hex is unreadable in a two-column pane; the first ``keep``
+    characters identify a digest well enough to eyeball (and to compare against the
+    verification log line).  The full value reaches the user through Copy SHA-256.
+    """
+    if not value:
+        return ""
+    return value[:keep] + "…"
+
+
+def queued_start_label(not_before: float | None, now: float | None = None) -> str | None:
+    """Row text for a queued download with a future start time, or None when not scheduled.
+
+    Times later than today show the date too, so "starts 08:00" can never be read as today.
+    """
+    if not not_before or not_before <= 0:
+        return None
+    moment = time.time() if now is None else now
+    if not_before <= moment:
+        return None
+    formatted = time.strftime("%H:%M" if time.localtime(not_before)[:3] ==
+                              time.localtime(moment)[:3] else "%Y-%m-%d %H:%M",
+                              time.localtime(not_before))
+    return TEXT["queued_starts_at"].format(time=formatted)
+
+
 __all__ = [
     "STATE_LABELS",
     "UNKNOWN_ETA",
     "UNKNOWN_PERCENT",
     "UNKNOWN_SIZE",
     "connections_text",
+    "digest_text",
     "eta_seconds",
     "format_eta",
     "format_size",
@@ -144,6 +188,8 @@ __all__ = [
     "name_label",
     "percent_text",
     "percent_value",
+    "queued_start_label",
+    "segments_text",
     "size_pair",
     "state_label",
     "status_text",

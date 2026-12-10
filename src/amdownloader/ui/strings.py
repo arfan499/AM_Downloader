@@ -101,6 +101,8 @@ TEXT: dict[str, str] = {    # window
     "details_conns": "Connections:",
     "details_state": "State:",
     "details_error": "Error:",
+    "details_sha": "SHA-256:",
+    "details_sha_copy": "Copy SHA-256",
     "details_none": "Select a download to see its details.",
     "details_multi": "{count} selected, total size {size}, speed {speed}",
     # status bar
@@ -119,6 +121,32 @@ TEXT: dict[str, str] = {    # window
     "add_error_scheme": "Enter an http:// or https:// URL.",
     "add_error_host": "The URL has no host.",
     "add_error_folder": "Choose a folder.",
+    # batch paste in the add dialog
+    "add_multi_toggle": "Add several URLs (one per line)",
+    "add_multi_hint": "Each URL becomes its own download.",
+    "add_batch_empty": "Enter at least one http(s) URL, one per line.",
+    "add_batch_too_many": "Only the first {max} URLs are queued.",
+    "add_batch_summary": "{added} added, {skipped} skipped",
+    "add_batch_skipped_reason": ": {reason}",
+    "add_duplicate": "Already in the list: {name}",
+    # per-download "start at" scheduling (add dialog)
+    "add_start_at": "Start at:",
+    "add_start_at_hint": "YYYY-MM-DD HH:MM or HH:MM (today); empty = now",
+    "add_start_at_bad": "That start time is not usable. Use YYYY-MM-DD HH:MM or HH:MM.",
+    # expected checksum field in the add dialog
+    "add_expected_sha": "SHA-256:",
+    "add_expected_hint": "optional; verifies the finished file",
+    "add_expected_bad": "That is not a SHA-256 checksum (64 hex characters, or a "
+                        "sha256sum-style line).",
+    # auto-organise hint in the add dialog
+    "add_organise_hint": "Auto-organise puts this file in: {folder}",
+    # row context menu
+    "action_start_now": "Start now",
+    "action_move_up": "Move up",
+    "action_move_down": "Move down",
+    "action_retry": "Retry now",
+    "action_show_error": "Show error",
+    "error_no_message": "No error recorded for this download.",
     # settings dialog
     "settings_title": "Settings",
     "settings_folder": "Default folder:",
@@ -135,6 +163,45 @@ TEXT: dict[str, str] = {    # window
     "settings_auto_update": "Automatic updates:",
     "settings_auto_update_ask": "Ask before restarting to install",
     "settings_auto_update_auto": "Install automatically when no download is running",
+    # speed and notifications group in the settings dialog
+    "settings_speed_group": "Speed and notifications",
+    "settings_speed_limit": "Download speed limit (kB/s):",
+    "settings_speed_unlimited": "0 = Unlimited",
+    "settings_notify_finish": "Notify when a download finishes",
+    "settings_queue_finish": "When the queue finishes:",
+    "queue_action_nothing": "Nothing",
+    "queue_action_sleep": "Sleep",
+    "queue_action_shutdown": "Shut down",
+    "queue_action_quit": "Quit",
+    # completion notifications (main window)
+    "notify_finished_title": "Download finished",
+    "notify_finished": "{name} ({size})",
+    "notify_failed_title": "Download failed",
+    "notify_failed": "{message}",
+    "queue_action_sleep_note": "Queue finished - going to sleep.",
+    "queue_action_shutdown_note": "Queue finished - shutting down in 30 seconds.",
+    # start-at scheduling shown on a queued row and in the details pane
+    "queued_starts_at": "Queued (starts {time})",
+    "details_starts": "Starts:",
+    # segment progress for HLS/DASH stream downloads ("12/48 segments")
+    "segments_progress": "{done}/{total} segments",
+    # per-host request profiles group in the settings dialog
+    "settings_host_profiles": "Per-host request profiles",
+    "settings_host_profiles_hint": "Headers AM Downloader sends to a host (a domain also matches "
+                                   "its subdomains). Cookies are encrypted in the settings file.",
+    "profile_host": "Host:",
+    "profile_referer": "Referer:",
+    "profile_user_agent": "User agent:",
+    "profile_cookies": "Cookies:",
+    "profile_show": "Show",
+    "profile_hide": "Hide",
+    "profile_add": "Add profile",
+    "profile_remove": "Remove",
+    "profile_bad_host": "Enter a plain host name like example.com (no http://, no path).",
+    "profile_duplicate": "A profile for {host} already exists.",
+    "profile_limit": "At most {max} host profiles.",
+    # auto-organise checkbox in the settings dialog
+    "settings_auto_organise": "Sort downloads into type folders (Video, Audio, ...)",
     # proxy group in the settings dialog
     "settings_proxy": "Proxy",
     "settings_proxy_auto": "Automatic (system/environment)",
@@ -168,6 +235,9 @@ TEXT: dict[str, str] = {    # window
     "error_title": "AM Downloader",
     "status_finished": "Finished: {name}",
     "status_failed": "Failed: {message}",
+    "status_sha_copying": "Computing the SHA-256...",
+    "status_sha_copied": "SHA-256 copied to the clipboard: {digest}",
+    "status_sha_failed": "Could not compute the SHA-256: {message}",
     "batch_rejected": "{action} failed: {message}",
     "remove_batch_confirm": "Remove {count} downloads from the list?\n\n"
                             "Files already on disk are left untouched; this only forgets "

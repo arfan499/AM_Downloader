@@ -8,8 +8,10 @@ Chrome and Edge share the same extension format, so one folder covers both.
 - The desktop app listens on `127.0.0.1` only, on port 47823 by default.
 - Every request must carry a **pairing token** that the app generates and stores in
   `%LOCALAPPDATA%\AMDownloader\config.json`. The extension cannot reach the app without it.
-- The extension takes over new downloads (optional) and adds a right-click item,
-  **Download with AM Downloader**.
+- The extension takes over new downloads according to the **capture rules** (optional) and adds
+  a right-click item, **Download with AM Downloader**.
+- **The desktop app's Settings must have the browser API enabled** (*Accept downloads from the
+  browser extension*), or nothing here can reach it.
 
 Nothing is exposed to the network: the listener is loopback-only and refuses any request without
 the token. Turning the feature off in the app closes the port.
@@ -35,7 +37,34 @@ could not bind the port (the app tells you in its status bar if the port is take
 | Pairing token | Copied from the app. Required. |
 | Port | Must match the app (default 47823). |
 | Enabled | Master switch for the extension. |
-| Take over downloads | When on, downloads started in the browser are cancelled and re-queued in the app. Turn it off to keep only the right-click menu. |
+| Downloads to capture | Which browser downloads the app takes over — see below. |
+
+### Downloads to capture
+
+Three modes, instead of the old single on/off:
+
+- **Take all downloads** — every http/https download goes to the app. This is the default and
+  matches what older versions did.
+- **Use the rules below** — one rule per file type: **take** (the app gets it silently),
+  **ask** (a notification; press *Download with AM Downloader* to move it, ignore it to keep
+  the browser's copy), or **leave to the browser**. Unlisted types — and files with no
+  extension, like `https://example.com/get?id=17` — are always left to the browser. Use
+  *add a type* for anything not in the list, including compound types such as `tar.gz`.
+- **Off** — the extension never intercepts; only the right-click menu works.
+
+Shipped rules: `.zip .exe .msi .iso .7z .rar` are taken; `.mp4 .mkv .mp3 .pdf` ask.
+
+The browser's own download is cancelled **only after** the app has accepted it, in every mode,
+so a closed or unpaired app never costs you a file. The right-click item ignores the rules:
+if you chose it, the app gets the download.
+
+## Testing the rules logic
+
+The decision logic is pure and browser-free:
+
+```
+node --test browser-extension/test/capture.test.js
+```
 
 ## Honest limits
 

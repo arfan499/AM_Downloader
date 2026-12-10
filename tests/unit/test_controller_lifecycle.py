@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import queue
 import threading
+import time
 import unittest
 
 from amdownloader.app.controller import DownloadController
@@ -80,6 +83,651 @@ class ControllerLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "controller is closed"):
             controller.start()
         self.assertIsNone(controller._thread)
+
+
+class ControllerRateLimitTests(unittest.TestCase):
+    """The GUI speed cap must reach the engine's EngineConfig as bytes/s."""
+
+    def _config_for(self, max_speed_kbps: int) -> object:
+        import tempfile
+        from dataclasses import replace
+        from pathlib import Path
+        from unittest.mock import patch
+        from amdownloader.app.controller import _Link
+        from amdownloader.app.settings import Settings
+        from amdownloader.engine.planner import DownloadPlan
+        from amdownloader.store.repository import DownloadRecord
+
+        controller = DownloadController(
+            EventBus(), settings=replace(Settings(default_folder="x"),
+                                         max_speed_kbps=max_speed_kbps))
+        plan = DownloadPlan(size=1024, ranges_ok=True, etag=None, last_modified=None,
+                           filename="f.bin", final_url="https://example.com/f.bin")
+        record = DownloadRecord(
+            id="dl-1", url="https://example.com/f.bin", final_path="", part_path="",
+            size=1024, etag=None, last_modified=None, content_type=None, state="queued",
+            conns=4)
+        link = _Link(id="dl-1", record=record, folder=tempfile.mkdtemp(), filename=None,
+                     conns=4, stop=threading.Event())
+        captured: dict[str, object] = {}
+
+        class FakeEngine:
+            def __init__(self, config, *args, **kwargs):
+                captured["config"] = config
+
+            def run(self):
+                return type("R", (), {"complete": False, "path": None, "total": 0})()
+
+        with patch("amdownloader.app.controller.probe", return_value=plan), \
+                patch("amdownloader.app.controller.DownloadEngine", FakeEngine):
+            controller._runner_main(link)
+        return captured["config"]
+
+    def test_zero_cap_leaves_rate_limit_unlimited(self) -> None:
+        config = self._config_for(0)
+        self.assertIsNotNone(config, "the engine was never given a config")
+        self.assertIsNone(config.rate_limit)
+
+    def test_speed_cap_is_scaled_from_kilobytes_to_bytes_per_second(self) -> None:
+        config = self._config_for(300)
+        self.assertEqual(config.rate_limit, 307200)
+
+
+class ControllerQueueCommandTests(unittest.TestCase):
+    """Batch add, duplicate reporting, start-now / move / retry, and failure scrubbing.
+
+    A wired controller without its thread: the database and repository are installed by
+    hand and commands are pumped through ``_handle`` synchronously, so every assertion is
+    about state, not timing.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-queue-")
+        self.addCleanup(self._tmp.cleanup)
+        settings = Settings(default_folder=self._tmp.name).normalized()
+        db_path = os.path.join(self._tmp.name, "state.db")
+        self.controller = DownloadController(EventBus(), settings=settings, db_path=db_path)
+        self.controller._db = Database(db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+
+    def _pump(self) -> None:
+        """Run every queued command through the controller-thread handler, in order."""
+        while True:
+            try:
+                item = self.controller._commands.get_nowait()
+            except queue.Empty:
+                return
+            self.controller._handle(item)
+
+    def test_add_many_queues_every_valid_line_in_order(self) -> None:
+        urls = [f"https://example.com/f{i}.bin" for i in range(3)]
+        reports = self.controller.add_many(urls)
+        self.assertEqual([report.kind for report in reports], ["added"] * 3)
+        self._pump()
+        ids = list(self.controller._pending)
+        self.assertEqual(len(ids), 3)
+        views = {view.id: view for view in self.controller.list()}
+        self.assertEqual([views[download_id].url for download_id in ids], urls)
+
+    def test_add_many_reports_bad_lines_without_blocking_the_rest(self) -> None:
+        reports = self.controller.add_many([
+            "https://example.com/good1.bin", "not a url", "", "https://example.com/good2.bin"])
+        # Blank lines are ignored silently; the bad line is reported but never stops the batch.
+        self.assertEqual([report.kind for report in reports], ["added", "bad", "added"])
+        self.assertEqual(reports[1].url, "not a url")
+        self.assertTrue(reports[1].reason)
+        self._pump()
+        self.assertEqual(len(self.controller._links), 2)
+
+    def test_add_many_caps_the_batch_at_max_batch(self) -> None:
+        from amdownloader.app.controller import MAX_BATCH
+
+        urls = [f"https://example.com/cap{i}.bin" for i in range(MAX_BATCH + 3)]
+        reports = self.controller.add_many(urls)
+        self.assertEqual(sum(1 for r in reports if r.kind == "added"), MAX_BATCH)
+        self.assertEqual(sum(1 for r in reports if r.kind == "truncated"), 3)
+        self._pump()
+        self.assertEqual(len(self.controller._links), MAX_BATCH)
+
+    def test_duplicate_url_reports_the_existing_download_id(self) -> None:
+        url = "https://example.com/dup.bin"
+        self.controller.add(url)
+        self._pump()
+        (original_id,) = list(self.controller._links)
+        self.assertEqual(self.controller.take_add_results(), [])
+        self.controller.add(url)
+        self._pump()
+        results = self.controller.take_add_results()
+        self.assertEqual([result.kind for result in results], ["duplicate"])
+        self.assertEqual(results[0].download_id, original_id)
+        self.assertEqual(results[0].url, url)
+        # Nothing was re-queued: one link, and the notice drains exactly once.
+        self.assertEqual(len(self.controller._links), 1)
+        self.assertEqual(self.controller.take_add_results(), [])
+
+    def test_start_now_jumps_the_queue_and_pauses_the_newest_active(self) -> None:
+        for name in ("a", "b", "c"):
+            self.controller.add(f"https://example.com/sn-{name}.bin")
+        self._pump()
+        controller = self.controller
+        controller._max_concurrent = 2
+        ids = list(controller._pending)
+        # Simulate the scheduler having started the first two (older first, so "b" is newest).
+        started = []
+        for download_id in ids[:2]:
+            controller._start_counter += 1
+            link = controller._links[download_id]
+            link.started = controller._start_counter
+            link.running = True
+            link.state = "active"
+            started.append(download_id)
+        for download_id in started:
+            controller._pending.remove(download_id)
+        controller._handle(("start_now", ids[2]))
+        self.assertEqual(controller._pending[0], ids[2])
+        self.assertEqual(controller._links[started[1]].state, "paused")
+        self.assertEqual(controller._links[started[0]].state, "active")
+        self.assertEqual(controller._links[ids[2]].state, "queued")
+
+    def test_move_reorders_both_the_pending_queue_and_the_rows(self) -> None:
+        for name in ("x", "y", "z"):
+            self.controller.add(f"https://example.com/mv-{name}.bin")
+        self._pump()
+        controller = self.controller
+        first, second, third = list(controller._pending)
+        self.assertEqual([view.id for view in controller.list()], [first, second, third])
+        controller._handle(("move", second, -1))
+        self.assertEqual(list(controller._pending), [second, first, third])
+        self.assertEqual([view.id for view in controller.list()], [second, first, third])
+        # Out of bounds and unknown ids are no-ops, never exceptions.
+        controller._handle(("move", second, -1))
+        self.assertEqual(list(controller._pending), [second, first, third])
+        controller._handle(("move", "no-such-id", 1))
+        self.assertEqual(list(controller._pending), [second, first, third])
+
+    def test_retry_requeues_and_clears_the_stored_error(self) -> None:
+        self.controller.add("https://example.com/rt.bin")
+        self._pump()
+        controller = self.controller
+        (download_id,) = list(controller._links)
+        controller._handle(("failed", download_id, "connection reset"))
+        self.assertEqual(controller._views[download_id].state, "failed")
+        self.assertIn("connection reset", controller._views[download_id].error)
+        controller._handle(("retry", download_id))
+        link = controller._links[download_id]
+        self.assertEqual(link.state, "queued")
+        self.assertIn(download_id, controller._pending)
+        self.assertIsNone(link.record.error)
+        self.assertIsNone(controller._views[download_id].error)
+        stored = controller._repo.get_download(download_id)
+        self.assertEqual(stored.state, "queued")
+        self.assertIsNone(stored.error)
+
+    def test_retry_ignores_rows_that_are_not_failed_or_canceled(self) -> None:
+        self.controller.add("https://example.com/live.bin")
+        self._pump()
+        controller = self.controller
+        (download_id,) = list(controller._links)
+        pending_before = list(controller._pending)
+        controller._handle(("retry", download_id))  # queued, not failed: no-op
+        self.assertEqual(list(controller._pending), pending_before)
+
+    def test_failure_message_never_carries_the_proxy_password(self) -> None:
+        import tempfile
+        from dataclasses import replace
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        tmp = tempfile.mkdtemp(prefix="amdl-scrub-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        settings = replace(Settings(default_folder=tmp),
+                           proxy="socks5://user@127.0.0.1:1080",
+                           proxy_password="sup3r-secret").normalized()
+        controller = DownloadController(EventBus(), settings=settings,
+                                        db_path=os.path.join(tmp, "state.db"))
+        controller._db = Database(os.path.join(tmp, "state.db"))
+        self.addCleanup(controller._db.close)
+        controller._repo = DownloadRepository(controller._db)
+        controller.add("https://example.com/sc.bin")
+        while True:
+            try:
+                item = controller._commands.get_nowait()
+            except queue.Empty:
+                break
+            controller._handle(item)
+        (download_id,) = list(controller._links)
+        controller._handle(("failed", download_id,
+                            "SOCKS5 auth rejected sup3r-secret for user"))
+        view_error = controller._views[download_id].error
+        stored_error = controller._repo.get_download(download_id).error
+        self.assertNotIn("sup3r-secret", view_error)
+        self.assertNotIn("sup3r-secret", stored_error)
+        self.assertIn("***", view_error)
+        self.assertIn("SOCKS5 auth rejected", view_error)
+
+
+class ControllerSchedulingTests(unittest.TestCase):
+    """Start-at scheduling, header profiles, segment pass-through and auto-organise.
+
+    Same synchronous-pump fixture as ControllerQueueCommandTests, plus a stubbed
+    ``_start`` so the scheduler is exercised without threads or network.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-sched-")
+        self.addCleanup(self._tmp.cleanup)
+        self.settings = Settings(default_folder=self._tmp.name).normalized()
+        db_path = os.path.join(self._tmp.name, "state.db")
+        self.controller = DownloadController(EventBus(), settings=self.settings,
+                                             db_path=db_path)
+        self.controller._db = Database(db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+        self.started: list[str] = []
+
+    def _stub_start(self) -> None:
+        def fake_start(link):
+            link.running = True
+            link.state = "active"
+            self.started.append(link.id)
+        self.controller._start = fake_start
+
+    def _pump(self) -> None:
+        while True:
+            try:
+                item = self.controller._commands.get_nowait()
+            except queue.Empty:
+                return
+            self.controller._handle(item)
+
+    # -- start-at scheduling -----------------------------------------------
+
+    def test_view_carries_the_scheduled_start(self) -> None:
+        future = time.time() + 7200
+        self.controller.add("https://example.com/late.bin", start_at=future)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        self.assertEqual(self.controller._links[download_id].not_before, future)
+        (view,) = self.controller.list()
+        self.assertEqual(view.not_before, future)
+
+    def test_future_item_is_held_while_a_due_item_behind_it_starts(self) -> None:
+        self._stub_start()
+        self.controller._max_concurrent = 5
+        self.controller.add("https://example.com/hold.bin", start_at=time.time() + 7200)
+        self.controller.add("https://example.com/now.bin")
+        self._pump()
+        held, now_due = list(self.controller._pending)
+        self.controller._schedule()
+        # The due item behind the gate runs and leaves the queue (that is what starting
+        # means for the scheduler); the scheduled item is neither started nor reordered.
+        self.assertEqual(self.started, [now_due])
+        self.assertEqual(list(self.controller._pending), [held])
+        self.assertFalse(self.controller._links[held].running)
+
+    def test_scheduled_item_starts_once_due(self) -> None:
+        self._stub_start()
+        self.controller.add("https://example.com/soon.bin", start_at=time.time() + 7200)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        link = self.controller._links[download_id]
+        self.controller._schedule()
+        self.assertEqual(self.started, [])
+        link.not_before = time.time() - 1  # the clock reached the scheduled start
+        self.controller._schedule()
+        self.assertEqual(self.started, [download_id])
+        self.assertNotIn(download_id, self.controller._pending)
+
+    def test_start_now_clears_the_gate_on_link_and_view(self) -> None:
+        self.controller.add("https://example.com/gated.bin", start_at=time.time() + 7200)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        self.controller._handle(("start_now", download_id))
+        self.assertEqual(self.controller._links[download_id].not_before, 0.0)
+        # The row snapshot refreshed too, otherwise "Queued (starts ...)" would linger.
+        (view,) = self.controller.list()
+        self.assertEqual(view.not_before, 0.0)
+        self.assertEqual(self.controller._pending[0], download_id)
+
+    def test_a_bad_start_at_is_treated_as_now(self) -> None:
+        self._stub_start()
+        self.controller._max_concurrent = 5
+        self.controller.add("https://example.com/past.bin", start_at=time.time() - 10)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        # A past gate must never hold the download: the schedule pass starts it at once.
+        # (The stored value is the past epoch, released by the "not_before > now" check;
+        # the contract this pins is behaviour, not the stored number.)
+        self.controller._schedule()
+        self.assertIn(download_id, self.started)
+        # A junk value from a hand-built command must never wedge the scheduler.
+        self.controller._handle(("add", {
+            "url": "https://example.com/junk.bin", "folder": self._tmp.name,
+            "filename": None, "conns": None, "referer": None, "start_at": "tomorrow"}))
+        (junk_id,) = [i for i in self.controller._links
+                      if self.controller._links[i].record.url.endswith("junk.bin")]
+        self.assertEqual(self.controller._links[junk_id].not_before, 0.0)
+        self.controller._schedule()
+        self.assertIn(junk_id, self.started)
+
+    # -- per-host request profiles ------------------------------------------
+
+    def test_request_headers_merge_record_referer_and_host_profile(self) -> None:
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        profiles = {
+            "example.com": {"referer": "https://site", "user_agent": "UA",
+                            "cookies": "sid=1"},
+        }
+        self.controller._settings = replace(self.settings, host_profiles=profiles)
+        link = SimpleNamespace(record=SimpleNamespace(
+            url="https://cdn.example.com/f.bin", referer=""))
+        headers = self.controller._request_headers(link)
+        self.assertEqual(headers, {"Referer": "https://site", "User-Agent": "UA",
+                                   "Cookie": "sid=1"})
+        # The record's own referer wins over the profile's.
+        link = SimpleNamespace(record=SimpleNamespace(
+            url="https://example.com/f.bin", referer="https://page"))
+        headers = self.controller._request_headers(link)
+        self.assertEqual(headers["Referer"], "https://page")
+        # No record referer and no profile: nothing to send.
+        self.controller._settings = replace(self.settings, host_profiles={})
+        link = SimpleNamespace(record=SimpleNamespace(
+            url="https://bare.org/f.bin", referer="https://page"))
+        self.assertEqual(self.controller._request_headers(link), {"Referer": "https://page"})
+        self.assertIsNone(self.controller._request_headers(
+            SimpleNamespace(record=SimpleNamespace(url="https://bare.org/f.bin",
+                                                   referer=""))))
+
+    # -- segment progress pass-through ---------------------------------------
+
+    def test_publish_progress_forwards_segment_counts(self) -> None:
+        from types import SimpleNamespace
+
+        engine_progress = SimpleNamespace(downloaded=10, total=100, speed=5.0,
+                                          active_workers=2, elapsed=1.0,
+                                          segments_done=12, segments_total=48)
+        self.controller._publish_progress("dl-1", engine_progress)
+        events = self.controller.bus.poll()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].segments_done, 12)
+        self.assertEqual(events[0].segments_total, 48)
+        # A plain segmented download (no segment attributes) publishes None counts.
+        plain = SimpleNamespace(downloaded=1, total=2, speed=0.0, active_workers=1,
+                                elapsed=0.0)
+        self.controller._publish_progress("dl-2", plain)
+        (event,) = self.controller.bus.poll()
+        self.assertIsNone(event.segments_done)
+        self.assertIsNone(event.segments_total)
+
+    # -- auto-organise at add time -------------------------------------------
+
+    def test_organise_sorts_new_downloads_into_category_folder(self) -> None:
+        from dataclasses import replace
+
+        self.controller._settings = replace(self.settings, auto_organise=True)
+        self.controller.add("https://example.com/movie.mp4")
+        self.controller.add("https://example.com/song.mp3")
+        self._pump()
+        by_url = {link.record.url: link for link in self.controller._links.values()}
+        video = by_url["https://example.com/movie.mp4"]
+        audio = by_url["https://example.com/song.mp3"]
+        self.assertTrue(os.path.basename(video.folder) == "Video", video.folder)
+        self.assertTrue(os.path.basename(audio.folder) == "Audio", audio.folder)
+        self.assertIn(os.path.join("Video", "movie.mp4"),
+                      video.record.final_path.replace("\\", os.sep))
+        self.assertTrue(os.path.isdir(video.folder))
+
+    def test_organise_off_leaves_the_folder_alone(self) -> None:
+        self.controller.add("https://example.com/movie.mp4")
+        self._pump()
+        (link,) = self.controller._links.values()
+        self.assertEqual(os.path.normpath(link.folder),
+                         os.path.normpath(self._tmp.name))
+        self.assertNotIn("Video", link.record.final_path)
+
+
+class ControllerChecksumTests(unittest.TestCase):
+    """Expected checksum verification and the persisted scheduled start.
+
+    Same synchronous-pump fixture as :class:`ControllerQueueCommandTests`: the database and
+    repository are installed by hand and commands are pumped through ``_handle``, so the
+    assertions are about state, events and persisted rows, not timing.  The finished-file
+    hash runs on real bytes written to a temp path (tiny files only).
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-sum-")
+        self.addCleanup(self._tmp.cleanup)
+        self.settings = Settings(default_folder=self._tmp.name).normalized()
+        self.db_path = os.path.join(self._tmp.name, "state.db")
+        self.controller = DownloadController(EventBus(), settings=self.settings,
+                                             db_path=self.db_path)
+        self.controller._db = Database(self.db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+
+    def _pump(self) -> None:
+        while True:
+            try:
+                item = self.controller._commands.get_nowait()
+            except queue.Empty:
+                return
+            self.controller._handle(item)
+
+    def _pump_on(self, controller) -> None:
+        while True:
+            try:
+                item = controller._commands.get_nowait()
+            except queue.Empty:
+                return
+            controller._handle(item)
+
+    def _fresh_controller(self):
+        """A second controller over the same database, with no links loaded by default."""
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        controller = DownloadController(EventBus(), settings=self.settings, db_path=self.db_path)
+        controller._db = Database(self.db_path)
+        self.addCleanup(controller._db.close)
+        controller._repo = DownloadRepository(controller._db)
+        return controller
+
+    def _result(self, path: str, size: int, sha256: str):
+        from amdownloader.engine.download import DownloadResult
+
+        return DownloadResult(path=path, size=size, sha256=sha256, fetched_bytes=size,
+                              elapsed=0.1, complete=True)
+
+    # -- matching checksum -------------------------------------------------
+
+    def test_matching_checksum_completes_and_logs_verification(self) -> None:
+        from amdownloader.app.events import Finished, LogLine, StateChanged
+        from amdownloader.util.hashutil import sha256_file
+
+        path = os.path.join(self._tmp.name, "good.bin")
+        with open(path, "wb") as handle:
+            handle.write(b"checksum-verified-bytes")
+        digest = sha256_file(path)
+        self.controller.add("https://example.com/good.bin", expected_sha256=digest)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        self.controller.bus.poll()  # drain the queued StateChanged; we only inspect the finish pass
+        self.controller._handle(("finished", download_id, self._result(path, 23, digest)))
+        events = self.controller.bus.poll()
+        kinds = [type(event).__name__ for event in events]
+        self.assertEqual(kinds, ["Finished", "LogLine", "StateChanged"])
+        self.assertIsInstance(events[0], Finished)
+        self.assertIsInstance(events[1], LogLine)
+        self.assertIn("checksum verified", events[1].message)
+        self.assertIsInstance(events[2], StateChanged)
+        self.assertEqual(events[2].state, "complete")
+        self.assertEqual(self.controller._links[download_id].state, "complete")
+        self.assertEqual(self.controller._repo.get_download(download_id).state, "complete")
+        self.assertTrue(os.path.isfile(path))  # file kept on disk
+
+    # -- mismatching checksum ----------------------------------------------
+
+    def test_mismatching_checksum_fails_without_a_finished_event(self) -> None:
+        import hashlib
+        from amdownloader.app.events import Failed
+
+        path = os.path.join(self._tmp.name, "bad.bin")
+        with open(path, "wb") as handle:
+            handle.write(b"actual content on disk")
+        expected = hashlib.sha256(b"some other content entirely").hexdigest()
+        self.controller.add("https://example.com/bad.bin", expected_sha256=expected)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        self.controller.bus.poll()
+        self.controller._handle(("finished", download_id, self._result(path, 22, expected)))
+        events = self.controller.bus.poll()
+        kinds = [type(event).__name__ for event in events]
+        self.assertNotIn("Finished", kinds, "a checksum mismatch must never publish Finished")
+        self.assertIn("Failed", kinds)
+        failed = next(event for event in events if isinstance(event, Failed))
+        self.assertIn("checksum did not match", failed.message)
+        link = self.controller._links[download_id]
+        self.assertEqual(link.state, "failed")
+        self.assertIn("checksum did not match", link.record.error)
+        self.assertIn("checksum did not match",
+                      self.controller._repo.get_download(download_id).error)
+        self.assertTrue(os.path.isfile(path))  # the file is left for the user to decide on
+
+    # -- unreadable finished file (OSError path) ---------------------------
+
+    def test_unreadable_finished_file_fails_not_raises(self) -> None:
+        from amdownloader.app.events import Failed
+
+        missing = os.path.join(self._tmp.name, "gone.bin")  # never created
+        self.controller.add("https://example.com/gone.bin", expected_sha256="ab" * 32)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        self.controller.bus.poll()
+        # Must not raise even though sha256_file hits FileNotFoundError (an OSError).
+        self.controller._handle(("finished", download_id, self._result(missing, 8, "ab" * 32)))
+        events = self.controller.bus.poll()
+        kinds = [type(event).__name__ for event in events]
+        self.assertNotIn("Finished", kinds)
+        failed = next(event for event in events if isinstance(event, Failed))
+        self.assertIn("could not read the finished file", failed.message)
+        self.assertEqual(self.controller._links[download_id].state, "failed")
+        self.assertIn("could not read the finished file",
+                      self.controller._repo.get_download(download_id).error)
+
+    # -- junk digest dropped on add, never blocks the download -------------
+
+    def test_junk_digest_is_ignored_and_download_still_queues(self) -> None:
+        from amdownloader.app.events import LogLine
+
+        self.controller.add("https://example.com/junk.bin", expected_sha256="not-a-digest")
+        self._pump()
+        (download_id,) = list(self.controller._links)  # the download was still queued
+        stored = self.controller._repo.get_download(download_id)
+        self.assertIsNone(stored.expected_sha256)
+        # add() normalises on the caller thread and logs the drop; nothing is verified later.
+        self.assertEqual(self.controller._links[download_id].record.expected_sha256, None)
+        events = self.controller.bus.poll()
+        notes = [event for event in events
+                 if isinstance(event, LogLine) and "ignoring unusable expected checksum"
+                 in event.message]
+        self.assertTrue(notes, "the ignored checksum must be reported as a log line")
+
+    # -- sha256sum-style line normalised -----------------------------------
+
+    def test_sha256sum_line_stores_bare_lowercase_digest(self) -> None:
+        hex64 = "AB" * 32  # 64 hex characters, deliberately upper-case
+        line = f"{hex64}  file.bin"
+        self.controller.add("https://example.com/sum.bin", expected_sha256=line)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        stored = self.controller._repo.get_download(download_id).expected_sha256
+        self.assertEqual(stored, hex64.lower())
+        self.assertEqual(len(stored), 64)
+        self.assertNotIn(" ", stored)
+
+    # -- scheduled start persists across a restart -------------------------
+
+    def test_scheduled_start_survives_restart_and_readd_clears_it(self) -> None:
+        from amdownloader.app.controller import _epoch_from_iso, _iso_from_epoch
+
+        future = time.time() + 7200
+        self.controller.add("https://example.com/later.bin", start_at=future)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        stored = self.controller._repo.get_download(download_id)
+        self.assertIsInstance(stored.not_before, str)
+        self.assertAlmostEqual(_epoch_from_iso(stored.not_before), future, delta=2)
+
+        # A second controller over the same database restores the gate as a future epoch.
+        restart = self._fresh_controller()
+        restart._load_existing(restart._repo)
+        restored = restart._links[download_id].not_before
+        self.assertGreater(restored, time.time())
+        self.assertAlmostEqual(restored, future, delta=2)
+
+        # Re-adding the same resumable row (part file present) with no start time clears it.
+        part = self.controller._links[download_id].record.part_path
+        with open(part, "wb"):
+            pass
+        readder = self._fresh_controller()  # no _load_existing, so the link is not tracked as dup
+        readder._handle(("add", {
+            "url": "https://example.com/later.bin", "folder": self._tmp.name,
+            "filename": None, "conns": None, "referer": None, "start_at": None,
+            "expected_sha256": None}))
+        self.assertIsNone(readder._repo.get_download(download_id).not_before)
+        # And an absent start_at stores no gate at all.
+        self.assertIsNone(_iso_from_epoch(None))
+
+    # -- regression: full-row upsert in _cmd_prepared keeps both fields ----
+
+    def test_prepared_upsert_preserves_checksum_and_schedule(self) -> None:
+        from amdownloader.engine.planner import DownloadPlan
+        from amdownloader.util.hashutil import sha256_file
+
+        path = os.path.join(self._tmp.name, "prep.bin")
+        with open(path, "wb") as handle:
+            handle.write(b"prepared bytes")
+        digest = sha256_file(path)
+        future = time.time() + 3600
+        self.controller.add("https://example.com/prep.bin", expected_sha256=digest,
+                            start_at=future)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        link = self.controller._links[download_id]
+        before = self.controller._repo.get_download(download_id)
+        plan = DownloadPlan(size=len(b"prepared bytes"), ranges_ok=True, etag=None,
+                            last_modified=None, filename="prep.bin",
+                            final_url="https://example.com/prep.bin")
+        self.controller._handle(("prepared", download_id, plan, link.record.final_path))
+        after = self.controller._repo.get_download(download_id)
+        # The full-row upsert writes from the in-memory record; both new columns must survive.
+        self.assertEqual(after.expected_sha256, before.expected_sha256)
+        self.assertEqual(after.expected_sha256, digest)
+        self.assertEqual(after.not_before, before.not_before)
+        self.assertIsInstance(after.not_before, str)
+        from amdownloader.app.controller import _epoch_from_iso
+        self.assertAlmostEqual(_epoch_from_iso(after.not_before), future, delta=2)
+        self.assertEqual(after.state, "active")
 
 
 if __name__ == "__main__":

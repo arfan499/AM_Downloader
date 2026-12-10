@@ -23,10 +23,13 @@ from tkinter import filedialog, ttk
 from amdownloader.app.settings import (
     MAX_CONCURRENT,
     MAX_CONNS,
+    MAX_HOST_PROFILES,
+    MAX_SPEED_KBPS,
     MIN_CONCURRENT,
     MIN_CONNS,
     THEMES,
     Settings,
+    valid_profile_host,
 )
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import resolve_mode, style_window
@@ -39,6 +42,16 @@ THEME_LABELS = {
     "auto": "Auto (follow Windows)",
 }
 THEME_VALUES = {label: value for value, label in THEME_LABELS.items()}
+
+#: Combobox label -> queue-finish action, in the order the user sees them. Same idiom as
+#: THEME_LABELS: the stored value is the lowercase setting, the label is the visible string.
+QUEUE_LABELS = {
+    "nothing": TEXT["queue_action_nothing"],
+    "sleep": TEXT["queue_action_sleep"],
+    "shutdown": TEXT["queue_action_shutdown"],
+    "quit": TEXT["queue_action_quit"],
+}
+QUEUE_VALUES = {label: value for value, label in QUEUE_LABELS.items()}
 
 #: The three proxy modes the dialog offers; they map onto the two persisted fields.
 PROXY_AUTO = "auto"
@@ -172,6 +185,12 @@ class SettingsDialog:
         self._api_var = tk.BooleanVar(value=settings.browser_api)
         self._token_var = tk.StringVar(value=settings.api_token)
         self._auto_update_var = tk.StringVar(value=settings.auto_update)
+        self._speed_var = tk.StringVar(value=str(settings.max_speed_kbps))
+        self._speed_hint_var = tk.StringVar()
+        self._notify_var = tk.BooleanVar(value=settings.notify_on_finish)
+        self._queue_action_var = tk.StringVar(
+            value=QUEUE_LABELS.get(settings.on_queue_finish, QUEUE_LABELS["nothing"]))
+        self._organise_var = tk.BooleanVar(value=settings.auto_organise)
         self._theme_var = tk.StringVar(value=THEME_LABELS.get(settings.theme,
                                                             TEXT["settings_theme_light"]))
         self._error_var = tk.StringVar()
@@ -262,22 +281,207 @@ class SettingsDialog:
                 mode=resolve_mode(settings.theme).capitalize()),
         ).grid(row=11, column=1, columnspan=2, sticky="w", padx=(0, 10))
 
+        self._build_speed_section()
+        self._build_profile_section()
+
         ttk.Label(self.window, textvariable=self._error_var, foreground="#b3261e").grid(
-            row=12, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+            row=14, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
 
         buttons = ttk.Frame(self.window)
-        buttons.grid(row=13, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
+        buttons.grid(row=15, column=0, columnspan=3, sticky="e", padx=10, pady=(12, 10))
         ttk.Button(buttons, text=TEXT["settings_ok"], command=self._on_ok).grid(
             row=0, column=0, padx=(0, 6))
         ttk.Button(buttons, text=TEXT["settings_cancel"], command=self._on_cancel).grid(
             row=0, column=1)
 
         self._load_proxy(settings)
+        self._load_profiles(settings)
         self._proxy_port_var.trace_add("write", self._proxy_port_written)
+        self._speed_var.trace_add("write", self._update_speed_hint)
+        self._update_speed_hint()
 
         self.window.bind("<Return>", lambda _event: self._on_ok())
         self.window.bind("<Escape>", lambda _event: self._on_cancel())
         self.window.grab_set()
+
+    # -- speed and notifications section -----------------------------------
+
+    def _build_speed_section(self) -> None:
+        """The Speed and notifications group: cap, notify checkbox, queue-finish action."""
+        box = ttk.LabelFrame(self.window, text=TEXT["settings_speed_group"])
+        box.grid(row=12, column=0, columnspan=3, sticky="ew", padx=10, pady=(4, 2))
+        box.columnconfigure(2, weight=1)
+        self._speed_box = box
+
+        ttk.Label(box, text=TEXT["settings_speed_limit"]).grid(
+            row=0, column=0, sticky="w", padx=8, pady=2)
+        self._speed_spin = ttk.Spinbox(box, from_=0, to=MAX_SPEED_KBPS, width=8,
+                                       textvariable=self._speed_var)
+        self._speed_spin.grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Label(box, textvariable=self._speed_hint_var).grid(
+            row=0, column=2, sticky="w", padx=8, pady=2)
+
+        ttk.Checkbutton(box, text=TEXT["settings_notify_finish"],
+                        variable=self._notify_var).grid(
+            row=1, column=0, columnspan=3, sticky="w", padx=8, pady=2)
+
+        ttk.Label(box, text=TEXT["settings_queue_finish"]).grid(
+            row=2, column=0, sticky="w", padx=8, pady=(2, 6))
+        self._queue_action_box = ttk.Combobox(
+            box, textvariable=self._queue_action_var,
+            values=list(QUEUE_LABELS.values()), state="readonly", width=14)
+        self._queue_action_box.grid(row=2, column=1, sticky="w", pady=(2, 6))
+
+        # Auto-organise is a download-placement behaviour, so it lives with the other
+        # download knobs rather than getting its own group.
+        ttk.Checkbutton(box, text=TEXT["settings_auto_organise"],
+                        variable=self._organise_var).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 6))
+
+    # -- per-host request profiles section ----------------------------------
+
+    def _build_profile_section(self) -> None:
+        """The host-profile editor: a scrollable stack of host rows plus Add."""
+        box = ttk.LabelFrame(self.window, text=TEXT["settings_host_profiles"])
+        box.grid(row=13, column=0, columnspan=3, sticky="ew", padx=10, pady=(4, 2))
+        box.columnconfigure(0, weight=1)
+        self._profile_box = box
+        self._profile_rows: list[dict] = []
+
+        ttk.Label(box, text=TEXT["settings_host_profiles_hint"], wraplength=560).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 0))
+
+        canvas = tk.Canvas(box, height=170, highlightthickness=0)
+        canvas.grid(row=1, column=0, sticky="ew", padx=(8, 0), pady=4)
+        bar = ttk.Scrollbar(box, orient="vertical", command=canvas.yview)
+        bar.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=4)
+        canvas.configure(yscrollcommand=bar.set)
+        inner = ttk.Frame(canvas)
+        self._profile_inner = inner
+        self._profile_canvas_window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
+            self._profile_canvas_window, width=e.width))
+        # Windows/macOS mouse wheel only reaches the canvas when the pointer is over it.
+        canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-1 * (e.delta // 120),
+                                                                  "units"))
+        self._profile_canvas = canvas
+
+        headers = (TEXT["profile_host"], TEXT["profile_referer"],
+                   TEXT["profile_user_agent"], TEXT["profile_cookies"])
+        for col, label in enumerate(headers):
+            ttk.Label(inner, text=label).grid(row=0, column=col, sticky="w",
+                                              padx=(4, 8), pady=(2, 0))
+
+        add = ttk.Button(box, text=TEXT["profile_add"], command=self._add_profile_row)
+        add.grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 6))
+        self._profile_add_button = add
+
+    def _add_profile_row(self, values: dict | None = None, index: int | None = None) -> None:
+        """Append (or insert) one editable host row, optionally pre-filled."""
+        if len(self._profile_rows) >= MAX_HOST_PROFILES:
+            self._error_var.set(TEXT["profile_limit"].format(max=MAX_HOST_PROFILES))
+            return
+        self._error_var.set("")
+        values = values or {}
+        frame = ttk.Frame(self._profile_inner)
+        widgets: dict = {
+            "frame": frame,
+            "host": tk.StringVar(value=str(values.get("host", ""))),
+            "referer": tk.StringVar(value=str(values.get("referer", ""))),
+            "user_agent": tk.StringVar(value=str(values.get("user_agent", ""))),
+            "cookies": tk.StringVar(value=str(values.get("cookies", ""))),
+            "shown": False,
+        }
+        ttk.Entry(frame, textvariable=widgets["host"], width=18).grid(
+            row=0, column=0, sticky="w", padx=(4, 8), pady=1)
+        ttk.Entry(frame, textvariable=widgets["referer"], width=22).grid(
+            row=0, column=1, sticky="w", padx=(0, 8), pady=1)
+        ttk.Entry(frame, textvariable=widgets["user_agent"], width=22).grid(
+            row=0, column=2, sticky="w", padx=(0, 8), pady=1)
+        cookie_entry = ttk.Entry(frame, textvariable=widgets["cookies"], width=24,
+                                 show="*")
+        cookie_entry.grid(row=0, column=3, sticky="w", padx=(0, 4), pady=1)
+        widgets["cookie_entry"] = cookie_entry
+        widgets["toggle"] = ttk.Button(
+            frame, text=TEXT["profile_show"], width=6,
+            command=lambda w=widgets: self._toggle_profile_cookies(w))
+        widgets["toggle"].grid(row=0, column=4, pady=1)
+        ttk.Button(frame, text=TEXT["profile_remove"], width=7,
+                   command=lambda w=widgets: self._remove_profile_row(w)).grid(
+            row=0, column=5, padx=(4, 4), pady=1)
+        if index is None:
+            self._profile_rows.append(widgets)
+            frame.grid(row=len(self._profile_rows), column=0, columnspan=6, sticky="ew")
+        else:
+            self._profile_rows.insert(index, widgets)
+            frame.grid(row=index + 1, column=0, columnspan=6, sticky="ew")
+            self._regrid_profile_rows()
+        frame.bind("<MouseWheel>", lambda e: self._profile_canvas.yview_scroll(
+            -1 * (e.delta // 120), "units"))
+        for child in frame.winfo_children():
+            child.bind("<MouseWheel>", lambda e: self._profile_canvas.yview_scroll(
+                -1 * (e.delta // 120), "units"))
+
+    def _regrid_profile_rows(self) -> None:
+        for position, widgets in enumerate(self._profile_rows):
+            widgets["frame"].grid(row=position + 1, column=0, columnspan=6, sticky="ew")
+
+    def _toggle_profile_cookies(self, widgets: dict) -> None:
+        widgets["shown"] = not widgets["shown"]
+        widgets["cookie_entry"].configure(show="" if widgets["shown"] else "*")
+        widgets["toggle"].configure(text=TEXT["profile_hide"] if widgets["shown"]
+                                    else TEXT["profile_show"])
+
+    def _remove_profile_row(self, widgets: dict) -> None:
+        if widgets not in self._profile_rows:
+            return
+        self._profile_rows.remove(widgets)
+        widgets["frame"].destroy()
+        self._regrid_profile_rows()
+
+    def _load_profiles(self, settings: Settings) -> None:
+        """Rebuild the editor rows from settings; stored order preserved, verbatim values."""
+        for widgets in getattr(self, "_profile_rows", []):
+            widgets["frame"].destroy()
+        self._profile_rows = []
+        for host, headers in (settings.host_profiles or {}).items():
+            values = dict(headers) if isinstance(headers, dict) else {}
+            values["host"] = str(host)
+            self._add_profile_row(values)
+
+    def _collect_profiles(self) -> tuple[dict, str]:
+        """``(host_profiles, error)`` from the editor rows.
+
+        Fully blank rows are dropped; a typed-but-unusable host is an error naming the row;
+        duplicate hosts after lowercasing are an error; untouched rows are preserved verbatim
+        (the value clean-up and the count cap are then applied by Settings.normalized()).
+        """
+        profiles: dict[str, dict[str, str]] = {}
+        for widgets in self._profile_rows:
+            host = widgets["host"].get().strip().lower()
+            entry = {key: widgets[key].get()
+                     for key in ("referer", "user_agent", "cookies")}
+            if not host and not any(value.strip() for value in entry.values()):
+                continue  # blank row
+            if not valid_profile_host(host):
+                return {}, TEXT["profile_bad_host"]
+            if host in profiles:
+                return {}, TEXT["profile_duplicate"].format(host=host)
+            profiles[host] = entry
+        if len(profiles) > MAX_HOST_PROFILES:  # pragma: no cover - the add button guards this
+            return {}, TEXT["profile_limit"].format(max=MAX_HOST_PROFILES)
+        return profiles, ""
+
+    def _update_speed_hint(self, *_args) -> None:
+        """Show "0 = Unlimited" only while the cap is blank or zero; clear it otherwise."""
+        text = self._speed_var.get().strip()
+        try:
+            unlimited = (int(text) if text else 0) <= 0
+        except ValueError:
+            unlimited = False
+        self._speed_hint_var.set(TEXT["settings_speed_unlimited"] if unlimited else "")
 
     # -- proxy section -----------------------------------------------------
 
@@ -558,12 +762,22 @@ class SettingsDialog:
         except ValueError:
             self._error_var.set(TEXT["settings_bad_number"])
             return
+        speed_text = self._speed_var.get().strip()
+        try:
+            speed = int(speed_text) if speed_text else 0
+        except ValueError:
+            self._error_var.set(TEXT["settings_bad_number"])
+            return
         theme = THEME_VALUES.get(self._theme_var.get(), "light")
         if theme not in THEMES:  # pragma: no cover - combobox is read-only
             theme = "light"
         proxy, proxy_password, proxy_error = self._proxy_result()
         if proxy_error:
             self._error_var.set(proxy_error)
+            return
+        host_profiles, profile_error = self._collect_profiles()
+        if profile_error:
+            self._error_var.set(profile_error)
             return
         self.result = Settings(
             default_folder=folder,
@@ -579,6 +793,11 @@ class SettingsDialog:
             proxy=proxy,
             proxy_password=proxy_password,
             auto_update=self._auto_update_var.get(),
+            max_speed_kbps=speed,
+            notify_on_finish=bool(self._notify_var.get()),
+            on_queue_finish=QUEUE_VALUES.get(self._queue_action_var.get(), "nothing"),
+            host_profiles=host_profiles,
+            auto_organise=bool(self._organise_var.get()),
         ).normalized()
         self._destroy()
 
@@ -606,21 +825,24 @@ class SettingsDialog:
             "_folder_var", "_conns_var", "_concurrent_var", "_clipboard_var",
             "_auto_var", "_startup_var", "_tray_var", "_api_var", "_token_var",
             "_theme_var", "_auto_update_var", "_error_var",
+            "_speed_var", "_speed_hint_var", "_notify_var", "_queue_action_var",
+            "_organise_var",
             "_proxy_mode_var", "_proxy_type_var", "_proxy_host_var", "_proxy_port_var",
             "_proxy_user_var", "_proxy_password_var", "_proxy_note_var",
             "_proxy_result_var",
         ):
             setattr(self, name, None)
-        self._proxy_box = None
-        self._proxy_detail = None
-        self._proxy_note = None
-        self._proxy_type_box = None
-        self._proxy_host_entry = None
-        self._proxy_port_box = None
-        self._proxy_user_entry = None
-        self._proxy_password_entry = None
-        self._proxy_test_button = None
-        self._proxy_mode_buttons = None
+        for name in (
+            "_proxy_box", "_proxy_detail", "_proxy_note", "_proxy_type_box",
+            "_proxy_host_entry", "_proxy_port_box", "_proxy_user_entry",
+            "_proxy_password_entry", "_proxy_test_button", "_proxy_mode_buttons",
+            "_speed_box", "_speed_spin", "_queue_action_box",
+            "_profile_box", "_profile_canvas", "_profile_inner", "_profile_add_button",
+        ):
+            setattr(self, name, None)
+        # Each row dict holds StringVars whose Tcl widgets died with the window; drop them
+        # the same way the shared variables are dropped above.
+        self._profile_rows = []
 
 
 def _safe_reason(exc: BaseException, secret: str) -> str:

@@ -17,19 +17,22 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from amdownloader.app.events import EventBus, Failed, Finished, LogLine, Progress, StateChanged
 from amdownloader.app.settings import MAX_CONCURRENT, MAX_CONNS, MIN_CONCURRENT, MIN_CONNS, Settings
-from amdownloader.app.settings import default_settings
+from amdownloader.app.settings import default_settings, host_profile_for, organise_folder
 from amdownloader.engine.download import (
     DownloadEngine,
     DownloadResult,
     EngineConfig,
     EngineProgress,
 )
+from amdownloader.engine.httpc import _redact_password
 from amdownloader.engine.planner import DownloadPlan, probe
 from amdownloader.engine.segmenter import SegmentTask
 from amdownloader.fs.naming import filename_from_url, safe_target, sanitize_filename, unique_path
@@ -40,6 +43,7 @@ from amdownloader.store.repository import (
     SegmentRecord,
     download_id_for,
 )
+from amdownloader.util.hashutil import normalise_digest, sha256_file
 from amdownloader.util.paths import part_path, state_db_path
 from amdownloader.util.urlutil import split_url
 
@@ -47,8 +51,28 @@ PROBE_TIMEOUT = 30.0
 SHUTDOWN_TIMEOUT = 5.0
 _LISTEN_INTERVAL = 0.05
 _DB_BATCH = 200
+#: Upper bound on how many URLs a single batch add may queue (a sane cap on a paste dump).
+MAX_BATCH = 200
+#: How many :class:`AddResult` notices the controller retains for the UI to drain.
+_ADD_RESULTS_CAP = 512
 #: UI-only pseudo state published by :meth:`DownloadController.remove`.
 STATE_REMOVED = "removed"
+
+
+@dataclass(frozen=True, slots=True)
+class AddResult:
+    """Outcome of one URL on the add path, drained by the UI.
+
+    ``kind`` is one of ``"added"`` (freshly queued), ``"duplicate"`` (already tracked in the
+    list, so nothing was re-queued), ``"bad"`` (the URL failed validation) or ``"truncated"``
+    (the batch exceeded :data:`MAX_BATCH`).  This is how an add returns a result without the
+    Tk thread blocking on the controller thread.
+    """
+
+    kind: str
+    download_id: str | None = None
+    url: str | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +89,13 @@ class DownloadView:
     state: str
     conns: int
     error: str | None = None
+    #: Epoch seconds before which this download must not start (0 = no schedule).  Persisted
+    #: with the download record (UTC ISO text), so a restart restores the gate; the view
+    #: carries it back as an epoch float for the "Queued (starts ...)" label.
+    not_before: float = 0.0
+    #: Lowercase hex digest the finished file must match (None = no verification).  Feature:
+    #: checksum verification; shown (truncated) in the details pane.
+    expected_sha256: str | None = None
 
 
 @dataclass(slots=True)
@@ -84,6 +115,11 @@ class _Link:
     resume_tasks: list[SegmentTask] | None = None
     engine: DownloadEngine | None = None
     thread: threading.Thread | None = None
+    started: int = 0
+    #: Epoch seconds this download may not start before (0 = now).  Persisted as UTC ISO text
+    #: on the record and restored at startup; cleared in storage by start-now, which is
+    #: exactly its purpose (feature: per-download "start at").
+    not_before: float = 0.0
 
 
 class _ProgressSink:
@@ -112,6 +148,8 @@ class DownloadController:
         self._links: dict[str, _Link] = {}
         self._pending: list[str] = []
         self._views: dict[str, DownloadView] = {}
+        self._add_results: deque[AddResult] = deque(maxlen=_ADD_RESULTS_CAP)
+        self._start_counter = 0
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -138,10 +176,27 @@ class DownloadController:
             self._thread.start()
 
     def add(self, url: str, folder: str | None = None, filename: str | None = None,
-            conns: int | None = None, referer: str | None = None) -> None:
-        """Queue a new download.  Raises ``ValueError`` for an unusable URL."""
+            conns: int | None = None, referer: str | None = None,
+            start_at: float | None = None,
+            expected_sha256: str | None = None) -> None:
+        """Queue a new download.  Raises ``ValueError`` for an unusable URL.
+
+        ``start_at`` is an epoch-seconds gate (feature: per-download start-at scheduling): the
+        item stays queued and its slot stays free until then.  It is persisted, so a restart
+        restores the gate, and :meth:`start_now` clears the stored value too.
+
+        ``expected_sha256`` (feature: checksum verification) is normalised here, on the
+        caller's thread: a malformed value is dropped with a log line rather than raised,
+        because a bad expected digest must never block the download itself.
+        """
         cleaned = (url or "").strip()
         split_url(cleaned)  # pure validation; raises for non-http(s) or hostless URLs
+        digest: str | None = None
+        if expected_sha256:
+            try:
+                digest = normalise_digest(expected_sha256)
+            except ValueError as exc:
+                self.bus.publish(LogLine(f"ignoring unusable expected checksum: {exc}"))
         with self._lifecycle_lock:
             if self._closing or self._closed:
                 raise RuntimeError("controller is closing")
@@ -151,6 +206,8 @@ class DownloadController:
                 "filename": filename or None,
                 "conns": conns,
                 "referer": referer or None,
+                "start_at": _epoch_or_none(start_at),
+                "expected_sha256": digest,
             }))
 
     def pause(self, download_id: str) -> None:
@@ -161,6 +218,92 @@ class DownloadController:
 
     def cancel(self, download_id: str) -> None:
         self._commands.put(("cancel", download_id))
+
+    def start_now(self, download_id: str) -> None:
+        """Jump the queue: start this download next, yielding a slot if the queue is full."""
+        self._commands.put(("start_now", download_id))
+
+    def move(self, download_id: str, delta: int) -> None:
+        """Shift a queued download within the pending queue by ``delta`` places (-1 up)."""
+        self._commands.put(("move", download_id, int(delta)))
+
+    def retry(self, download_id: str) -> None:
+        """Queue a failed or canceled download again (continues from its part file when valid)."""
+        self._commands.put(("retry", download_id))
+
+    def add_many(self, urls: list[str], folder: str | None = None,
+                 filename: str | None = None, conns: int | None = None,
+                 referer: str | None = None,
+                 start_at: float | None = None) -> list[AddResult]:
+        """Queue one download per pasted line, in the order given (batch add support).
+
+        Blank lines are ignored; lines that are not usable http(s) URLs and lines beyond
+        :data:`MAX_BATCH` are reported in the returned list and never block the rest of the
+        batch.  ``filename`` is accepted for symmetry with :meth:`add` and ignored: a batch
+        names every file from its own URL.  ``start_at`` (epoch seconds) applies to every
+        URL in the batch, like the other shared fields.  Duplicates cannot be judged here
+        (only the controller thread owns the live list), so they surface later through
+        :meth:`take_add_results`.
+        """
+        del filename  # a batch takes one name per URL, not one name for all
+        reports: list[AddResult] = []
+        with self._lifecycle_lock:
+            if self._closing or self._closed:
+                raise RuntimeError("controller is closing")
+            target_folder = folder or self._settings.default_folder
+            queued = 0
+            for line in urls:
+                cleaned = (line or "").strip()
+                if not cleaned:
+                    continue
+                try:
+                    split_url(cleaned)
+                except ValueError as exc:
+                    reports.append(AddResult("bad", None, cleaned, str(exc)))
+                    continue
+                if queued >= MAX_BATCH:
+                    reports.append(
+                        AddResult("truncated", None, cleaned,
+                                  f"batch limited to {MAX_BATCH} URLs"))
+                    continue
+                queued += 1
+                self._commands.put(("add", {
+                    "url": cleaned,
+                    "folder": target_folder,
+                    "filename": None,
+                    "conns": conns,
+                    "referer": referer or None,
+                    "start_at": _epoch_or_none(start_at),
+                }))
+                reports.append(AddResult("added", None, cleaned))
+        return reports
+
+    def take_add_results(self) -> list[AddResult]:
+        """Pop the add-path notices (duplicates) the UI has not shown yet."""
+        with self._lock:
+            if not self._add_results:
+                return []
+            drained = list(self._add_results)
+            self._add_results.clear()
+            return drained
+
+    def _note_add(self, result: AddResult) -> None:
+        with self._lock:
+            self._add_results.append(result)
+
+    def _scrub(self, message: str) -> str:
+        """Strip the proxy password from an engine message before it is stored or shown.
+
+        The engine scrubs its own exceptions, but any other failure text (an OS error,
+        a third-party traceback string) could still carry the credential from the proxy
+        spec, so every failure message passes through here as one choke point.
+        """
+        try:
+            return _redact_password(message,
+                                    getattr(self._settings, "proxy_password", ""),
+                                    getattr(self._settings, "proxy", ""))
+        except Exception:  # pragma: no cover - scrubbing must never swallow the failure
+            return message
 
     def remove(self, download_id: str) -> None:
         self._commands.put(("remove", download_id))
@@ -250,6 +393,12 @@ class DownloadController:
                 self._cmd_resume(item[1])
             elif kind == "cancel":
                 self._cmd_cancel(item[1])
+            elif kind == "start_now":
+                self._cmd_start_now(item[1])
+            elif kind == "move":
+                self._cmd_move(item[1], item[2])
+            elif kind == "retry":
+                self._cmd_retry(item[1])
             elif kind == "remove":
                 self._cmd_remove(item[1])
             elif kind == "max_concurrent":
@@ -275,7 +424,24 @@ class DownloadController:
         folder_text = str(payload["folder"] or self._settings.default_folder)
         filename = payload.get("filename")
         referer = payload.get("referer")
-        folder = Path(folder_text).expanduser()
+        start_at = _epoch_or_none(payload.get("start_at"))
+        # Feature: checksum verification.  add() normalises, but hand-built commands (local
+        # API tests, replays) can still carry junk, and one bad digest must not lose the
+        # download: drop it with a log line instead of raising inside the controller thread.
+        expected = payload.get("expected_sha256")
+        if expected:
+            try:
+                expected = normalise_digest(str(expected))
+            except ValueError:
+                self.bus.publish(LogLine("ignoring unusable expected checksum"))
+                expected = None
+        schedule = _iso_from_epoch(start_at)  # feature: persisted "start at"
+        base_name = sanitize_filename(filename) if filename else filename_from_url(url)
+        # Auto-organise (feature): sort by the FINAL file name's extension into a category
+        # subfolder, decided ONCE here at add time - a resumed or in-flight download keeps its
+        # recorded path, so files never move mid-flight.
+        folder = Path(organise_folder(base_name, folder_text,
+                                      self._settings.auto_organise)).expanduser()
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -287,7 +453,14 @@ class DownloadController:
             conns = self._settings.max_conns
         conns = max(MIN_CONNS, min(MAX_CONNS, int(conns)))
 
-        base_name = sanitize_filename(filename) if filename else filename_from_url(url)
+        # Same URL already live in the list: report it to the UI instead of quietly
+        # queueing a second copy under a different file name.
+        tracked = self._tracked_link_for(url)
+        if tracked is not None:
+            self._note_add(AddResult("duplicate", tracked.id, url))
+            self.bus.publish(StateChanged(tracked.id, tracked.state))
+            return
+
         target = safe_target(folder, base_name)
         download_id = download_id_for(url, os.fspath(target))
         existing = self._repo.get_download(download_id)
@@ -303,6 +476,7 @@ class DownloadController:
             download_id = download_id_for(url, os.fspath(target))
 
         if download_id in self._links:
+            self._note_add(AddResult("duplicate", download_id, url))
             self.bus.publish(StateChanged(download_id, self._links[download_id].state))
             return
 
@@ -311,18 +485,28 @@ class DownloadController:
                 id=download_id, url=url, final_path=os.fspath(target),
                 part_path=os.fspath(part_path(target)), size=None, etag=None,
                 last_modified=None, content_type=None, state="queued", conns=conns,
-                referer=referer)
+                referer=referer, expected_sha256=expected, not_before=schedule)
         else:
             record = existing
             record.url = url
             record.conns = conns
             record.referer = referer or record.referer
             record.state = "queued"
+            # Re-adding a resumable row replaces its expectations with the new ones.
+            record.expected_sha256 = expected
+            record.not_before = schedule
+        # The in-memory record must carry both values BEFORE any upsert: later full-row
+        # upserts (e.g. _cmd_prepared) would otherwise write NULL over the columns.
         self._repo.upsert_download(record)
+        # Pin the contract on the repo's dedicated setters too (cheap redundant UPDATE,
+        # and keeps the persistence path exercised even if the record fields drift).
+        self._repo.set_expected_sha256(download_id, expected)
+        self._repo.set_not_before(download_id, schedule)
 
         link = _Link(id=download_id, record=record, folder=os.fspath(folder),
                      filename=filename, conns=conns, stop=threading.Event(),
-                     state="queued", resume=resumable)
+                     state="queued", resume=resumable,
+                     not_before=start_at or 0.0)
         self._links[download_id] = link
         if download_id not in self._pending:
             self._pending.append(download_id)
@@ -361,6 +545,84 @@ class DownloadController:
                        and part.stat().st_size == link.record.size)
         link.state = "queued"
         self._repo.update_state(download_id, "queued")
+        if download_id not in self._pending:
+            self._pending.append(download_id)
+        self._set_view(link)
+        self.bus.publish(StateChanged(download_id, "queued"))
+
+    def _tracked_link_for(self, url: str) -> _Link | None:
+        """The live link already downloading (or queued for) this URL, if any."""
+        for link in self._links.values():
+            if link.record.url == url and link.state in ("queued", "active", "paused"):
+                return link
+        return None
+
+    def _cmd_start_now(self, download_id: str) -> None:
+        """Jump this download to the head of the queue, yielding a slot if all are busy."""
+        assert self._repo is not None
+        link = self._links.get(download_id)
+        if link is None or link.running or link.state in ("active", "complete"):
+            return
+        link.not_before = 0.0  # "start now" overrides a scheduled start time
+        # ... in storage as well: a start-now item that never survived to its time must not
+        # re-arm its gate after a restart.
+        link.record.not_before = None
+        self._repo.set_not_before(download_id, None)
+        self._set_view(link)  # drop the "starts ..." label from the row right away
+        if download_id in self._pending:
+            self._pending.remove(download_id)
+        self._pending.insert(0, download_id)
+        if link.state != "queued":
+            # A paused row re-arms like a resume: continue from its part file when valid.
+            part = Path(link.record.part_path)
+            link.resume = (link.record.size is not None and part.is_file()
+                           and part.stat().st_size == link.record.size)
+            link.state = "queued"
+            self._repo.update_state(download_id, "queued")
+            self._set_view(link)
+            self.bus.publish(StateChanged(download_id, "queued"))
+        active = [candidate for candidate in self._links.values() if candidate.running]
+        if len(active) >= self._max_concurrent:
+            # Free a slot now: the newest active download yields its place to this one.
+            victim = max(active, key=lambda candidate: candidate.started)
+            self._cmd_pause(victim.id)
+
+    def _cmd_move(self, download_id: str, delta: int) -> None:
+        """Swap a queued download with its neighbour in the pending queue, and in the rows."""
+        if download_id not in self._pending:
+            return
+        index = self._pending.index(download_id)
+        target = index + delta
+        if target < 0 or target >= len(self._pending):
+            return
+        neighbour = self._pending[target]
+        self._pending[index], self._pending[target] = neighbour, download_id
+        # The table shows the snapshot order, so the two rows must swap there too; the
+        # UI's row reconcile then moves the tree item on the next tick.
+        with self._lock:
+            ids = list(self._views)
+            if download_id in ids and neighbour in ids:
+                first, second = ids.index(download_id), ids.index(neighbour)
+                ids[first], ids[second] = ids[second], ids[first]
+                self._views = {key: self._views[key] for key in ids}
+        state = self._links[download_id].state if download_id in self._links else "queued"
+        self.bus.publish(StateChanged(download_id, state))
+
+    def _cmd_retry(self, download_id: str) -> None:
+        """Re-queue a failed or canceled download and clear its recorded error."""
+        assert self._repo is not None
+        link = self._links.get(download_id)
+        if link is None or link.running or link.state not in ("failed", "canceled"):
+            return
+        part = Path(link.record.part_path)
+        link.resume = (link.record.size is not None and part.is_file()
+                       and part.stat().st_size == link.record.size)
+        link.resume_wanted = False
+        link.record.error = None
+        link.state = "queued"
+        # update_state writes error=None, so the stored row loses the old failure text too.
+        self._repo.update_state(download_id, "queued")
+        link.record.error = None
         if download_id not in self._pending:
             self._pending.append(download_id)
         self._set_view(link)
@@ -426,15 +688,47 @@ class DownloadController:
         link.resume_tasks = None
         link.resume = False
         link.resume_wanted = False
-        link.state = "complete"
         link.record.size = result.size
         link.record.total_bytes = result.size
+        # Feature: checksum verification.  Hashing the final file runs here, on the controller
+        # thread, never on the Tk thread; a multi-GB file therefore costs the UI nothing.  A
+        # mismatch is a FAILURE, and the file is NEVER deleted - the user decides what to do
+        # with a file that hashed wrong, not us.
+        expected = link.record.expected_sha256
+        if expected:
+            try:
+                actual = sha256_file(result.path)
+            except OSError as exc:
+                self._reject_checksum(download_id, link, result,
+                                     f"could not read the finished file to verify: {exc}")
+                return
+            if actual != expected:
+                self._reject_checksum(
+                    download_id, link, result,
+                    f"checksum did not match: expected {expected[:12]}…, got {actual[:12]}…")
+                return
+        link.state = "complete"
         self._repo.update_state(download_id, "complete")
         self._set_view(link, size=result.size, downloaded=result.size, path=result.path)
         self.bus.publish(Finished(download_id=download_id, path=result.path, size=result.size,
                                   sha256=result.sha256, elapsed=result.elapsed,
                                   fetched_bytes=result.fetched_bytes))
+        if expected:
+            self.bus.publish(LogLine(f"checksum verified: {actual[:12]}…", download_id))
         self.bus.publish(StateChanged(download_id, "complete"))
+
+    def _reject_checksum(self, download_id: str, link: _Link, result: DownloadResult,
+                         message: str) -> None:
+        """Finish path when the checksum cannot be honoured: fail the row, keep the file."""
+        message = self._scrub(message)
+        link.state = "failed"
+        link.record.error = message
+        self._repo.update_state(download_id, "failed", message)
+        self._set_view(link, size=result.size, downloaded=result.size, path=result.path,
+                       error=message)
+        self.bus.publish(LogLine(f"checksum check failed: {message}", download_id))
+        self.bus.publish(Failed(download_id, message))
+        self.bus.publish(StateChanged(download_id, "failed"))
 
     def _cmd_stopped(self, download_id: str) -> None:
         assert self._repo is not None
@@ -460,6 +754,9 @@ class DownloadController:
         link = self._links.get(download_id)
         if link is None:
             return
+        # One choke point: nothing that reaches storage, the rows or the UI carries a
+        # proxy password.
+        message = self._scrub(message)
         link.running = False
         link.engine = None
         link.resume_tasks = None
@@ -473,12 +770,25 @@ class DownloadController:
     # -- scheduling --------------------------------------------------------
 
     def _schedule(self) -> None:
+        """Fill free slots with the first DUE queued items, in queue order.
+
+        Index scan instead of pop(0): an item held back by its start-at gate must stay in
+        the queue untouched (pop-then-reappend would shuffle it behind items added later).
+        Dead or already-running ids are removed in place, like the old pop path did.
+        """
         active = sum(1 for link in self._links.values() if link.running)
-        while self._pending and active < self._max_concurrent:
-            download_id = self._pending.pop(0)
+        now = time.time()
+        index = 0
+        while index < len(self._pending) and active < self._max_concurrent:
+            download_id = self._pending[index]
             link = self._links.get(download_id)
             if link is None or link.running:
+                del self._pending[index]
                 continue
+            if link.not_before and link.not_before > now:
+                index += 1
+                continue
+            del self._pending[index]
             self._start(link)
             active += 1
 
@@ -497,6 +807,9 @@ class DownloadController:
         link.resume_tasks = tasks
         link.stop = threading.Event()
         link.running = True
+        # Book the start order so "start now" knows which active download is the newest.
+        self._start_counter += 1
+        link.started = self._start_counter
         thread = threading.Thread(target=self._runner_main, args=(link,),
                                   name=f"amdl-dl-{link.id[:8]}", daemon=True)
         link.thread = thread
@@ -507,8 +820,7 @@ class DownloadController:
     def _runner_main(self, link: _Link) -> None:
         engine: DownloadEngine | None = None
         try:
-            referer = link.record.referer
-            headers = {"Referer": referer} if referer else None
+            headers = self._request_headers(link)
             plan = probe(link.record.url, headers=headers, timeout=PROBE_TIMEOUT)
             dest = self._resume_destination(link, plan)
             if dest is None:
@@ -521,11 +833,16 @@ class DownloadController:
                 self._post("stopped", link.id)
                 return
             self._post("prepared", link.id, plan, os.fspath(dest))
+            # A 0 cap means unlimited (EngineConfig.rate_limit stays None); the token bucket is
+            # bytes/s and the setting is kB/s, so scale by 1024 - the same contract the CLI uses.
+            cap_kbps = getattr(self._settings, "max_speed_kbps", 0) or 0
+            rate_limit = float(cap_kbps * 1024) if cap_kbps > 0 else None
             config = EngineConfig(url=link.record.url, dest=dest, conns=link.conns,
                                   auto_tune=self._settings.auto_conns,
                                   headers=headers or {},
                                   part_path=part_path(dest),
                                   proxy=self._settings.proxy,
+                                  rate_limit=rate_limit,
                                   proxy_password=getattr(self._settings, "proxy_password", ""))
             engine = DownloadEngine(
                 config, plan=plan, resume_tasks=link.resume_tasks,
@@ -543,6 +860,27 @@ class DownloadController:
         except BaseException as exc:
             link.engine = None
             self._post("failed", link.id, _describe(exc))
+
+    def _request_headers(self, link: _Link) -> dict[str, str] | None:
+        """Merge the per-record referer with the host profile for this URL (feature: per-host
+        profiles).  The record's own referer wins; the profile supplies a referer only when the
+        record has none, plus any user-agent and cookie header.  Returns None when there is
+        nothing to send.  Cookie values never leave this method: they are not logged or shown.
+        """
+        try:
+            host = split_url(link.record.url).host
+        except ValueError:
+            host = ""
+        profile = host_profile_for(getattr(self._settings, "host_profiles", None), host)
+        headers: dict[str, str] = {}
+        referer = link.record.referer or profile.get("referer")
+        if referer:
+            headers["Referer"] = str(referer)
+        if profile.get("user_agent"):
+            headers["User-Agent"] = profile["user_agent"]
+        if profile.get("cookies"):
+            headers["Cookie"] = profile["cookies"]
+        return headers or None
 
     def _resume_destination(self, link: _Link, plan: DownloadPlan) -> Path | None:
         """Return the recorded destination when the part file can really be resumed."""
@@ -565,7 +903,11 @@ class DownloadController:
         self.bus.publish(Progress(download_id=download_id, downloaded=progress.downloaded,
                                   total=progress.total, speed=progress.speed,
                                   active_workers=progress.active_workers,
-                                  elapsed=progress.elapsed))
+                                  elapsed=progress.elapsed,
+                                  # HLS/DASH segment counts (None for plain segmented files -
+                                  # the UI then shows nothing extra).
+                                  segments_done=getattr(progress, "segments_done", None),
+                                  segments_total=getattr(progress, "segments_total", None)))
 
     def _post(self, kind: str, *payload: Any) -> None:
         self._commands.put((kind, *payload))
@@ -602,7 +944,10 @@ class DownloadController:
             link = _Link(id=record.id, record=record,
                          folder=os.fspath(Path(record.final_path).parent),
                          filename=None, conns=record.conns, stop=threading.Event(),
-                         state=record.state)
+                         state=record.state,
+                         # Feature: persisted "start at".  The stored ISO gate survives the
+                         # restart; a junk value restores as no gate, never as a crash.
+                         not_before=_epoch_from_iso(record.not_before))
             self._links[record.id] = link
             self._set_view(link)
 
@@ -648,6 +993,8 @@ class DownloadController:
             state=link.state,
             conns=link.conns,
             error=error if error is not None else record.error,
+            not_before=link.not_before,
+            expected_sha256=record.expected_sha256,
         )
         with self._lock:
             self._views[link.id] = view
@@ -660,6 +1007,40 @@ def _host_of(url: str) -> str:
         return ""
 
 
+def _epoch_or_none(value: object) -> float | None:
+    """Coerce a start-at input to a positive epoch float, or None for anything unusable."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _iso_from_epoch(epoch: float | None) -> str | None:
+    """Store a start-at gate the way the database keeps it: UTC ISO text, or None."""
+    if not epoch or epoch <= 0:
+        return None
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def _epoch_from_iso(value: object) -> float:
+    """Inverse of :func:`_iso_from_epoch`; absent, unparseable or past values become 0.0.
+
+    A naive stamp is assumed UTC (that is all we write).  A negative or broken value must
+    never hold a restored download forever: it degrades to "no gate", the pre-feature
+    behaviour, and never raises on the controller thread.
+    """
+    if not value or not isinstance(value, str):
+        return 0.0
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return 0.0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return max(0.0, moment.timestamp())
+
+
 def _describe(exc: BaseException) -> str:
     text = str(exc).strip()
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
@@ -668,5 +1049,7 @@ def _describe(exc: BaseException) -> str:
 __all__ = [
     "DownloadController",
     "DownloadView",
+    "AddResult",
+    "MAX_BATCH",
     "STATE_REMOVED",
 ]
