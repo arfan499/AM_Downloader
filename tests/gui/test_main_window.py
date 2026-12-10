@@ -6,6 +6,7 @@ import unittest
 import gc
 import json
 import queue
+import re
 from dataclasses import replace
 from tkinter import ttk
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from amdownloader.util.hashutil import normalise_digest
 from amdownloader.ui.main_window import MainWindow
 from amdownloader.ui.main_window import _ApiAddCallback
 from amdownloader.ui.main_window import (AUTO_PROGRESS_INTERVAL_S, AUTO_UPDATE_THREAD,
+                                         COLUMNS, MIN_HEIGHT, MIN_WIDTH,
                                          _auto_update_worker, _menu_state, MENU_ACTIONS,
                                          queue_is_busy)
 from amdownloader.ui.settings_dialog import SettingsDialog
@@ -62,12 +64,26 @@ def find_button(widget, label):
             return found
     return None
 
+
+def find_check(widget):
+    """First ttk checkbutton under *widget* (the remove dialog's delete-file box)."""
+    for child in widget.winfo_children():
+        if isinstance(child, ttk.Checkbutton):
+            return child
+        found = find_check(child)
+        if found is not None:
+            return found
+    return None
+
+
 class _FakeRows:
     """Deterministic controller snapshot with recorded per-id command calls."""
 
     def __init__(self, case, views, failures=None):
         self.views = list(views)
         self.calls = {"pause": [], "resume": [], "remove": []}
+        #: The ``delete_files`` flag every recorded remove call carried.
+        self.delete_flags = []
         self.list_calls = 0
         self._failures = failures or {}
         for kind in self.calls:
@@ -83,8 +99,10 @@ class _FakeRows:
         return list(self.views)
 
     def _recorder(self, kind):
-        def command(download_id):
+        def command(download_id, delete_files=False):
             self.calls[kind].append(download_id)
+            if kind == "remove":
+                self.delete_flags.append(bool(delete_files))
             failure = self._failures.get(kind, {}).get(download_id)
             if failure is not None:
                 raise failure
@@ -135,6 +153,14 @@ class MainWindowTests(ServerTestCase):
         swaps = patch.object(update_mod, "launch_swap", side_effect=record_swap)
         swaps.start()
         self.addCleanup(swaps.stop)
+        # The window now persists geometry on close; patch the writer class-wide so no test (and
+        # no teardown close) ever touches the owner's %LOCALAPPDATA%\AMDownloader\config.json.
+        # Individual geometry tests assert on these recorded Settings objects.
+        self.save_settings_calls = []
+        save_patch = patch("amdownloader.ui.main_window.save_settings",
+                           side_effect=self.save_settings_calls.append)
+        save_patch.start()
+        self.addCleanup(save_patch.stop)
         self.server = self.serve(size=2 * 1024 * 1024)
         self.settings = Settings(
             default_folder=str(self.tmp / "downloads"),
@@ -364,6 +390,41 @@ class MainWindowTests(ServerTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return prompts
+
+    def _answer_remove_dialog(self, outcome):
+        """Answers the real remove-confirmation dialog without a nested Tk loop.
+
+        ``outcome``: ``"cancel"`` presses Cancel, ``"remove"`` confirms leaving the
+        checkbox alone, ``"remove_delete"`` ticks it first.  Returns one observation
+        dict per dialog presented, captured while the dialog was still alive — the
+        button press destroys its widgets, so reading them afterwards is a TclError:
+        ``text`` is the prompt label, ``check`` whether a delete-files box exists,
+        ``disabled``/``selected`` its ttk state (``selected`` after the tick when the
+        outcome says to tick it).
+        """
+        shown = []
+
+        def fake_wait(dialog):
+            check = find_check(dialog)
+            if check is not None and outcome == "remove_delete":
+                check.invoke()
+            shown.append({
+                "dialog": dialog,
+                "text": dialog_text(dialog),
+                "check": check is not None,
+                "disabled": check is not None and "disabled" in check.state(),
+                "selected": check is not None and check.instate(["selected"]),
+            })
+            label = TEXT["remove_cancel"] if outcome == "cancel" else TEXT["remove_ok"]
+            button = find_button(dialog, label)
+            if button is None:
+                raise AssertionError(f"remove dialog has no {label!r} button")
+            button.invoke()
+
+        patcher = patch.object(self.window.root, "wait_window", fake_wait)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return shown
 
     def _build_second_window(self):
         """A second MainWindow over the same root, with close() reduced to the closed flag.
@@ -1001,9 +1062,10 @@ class MainWindowTests(ServerTestCase):
         self.assertEqual(rows.calls["pause"], ["a"])
         self.window._on_resume()
         self.assertEqual(rows.calls["resume"], ["c"])
-        with patch("amdownloader.ui.main_window.messagebox.askyesno", return_value=True):
-            self.window._on_remove()
+        self._answer_remove_dialog("remove")
+        self.window._on_remove()
         self.assertEqual(rows.calls["remove"], ["a", "c"])
+        self.assertEqual(rows.delete_flags, [False, False])
         # Unselected rows were never commanded, and each command ran exactly once.
         self.assertEqual(rows.calls["pause"], ["a"])
         self.assertEqual(rows.calls["resume"], ["c"])
@@ -1033,11 +1095,14 @@ class MainWindowTests(ServerTestCase):
         self.window._sync_rows()
         self.window.tree.selection_set(("a",))
         self.window.tree.event_generate("<<TreeviewSelect>>")
-        with patch("amdownloader.ui.main_window.messagebox.askyesno") as ask:
-            self.window.buttons["toolbar_remove"].invoke()
-        ask.assert_not_called()
+        # The contract now: even a single removal confirms through the dialog, and a
+        # plain confirm only untracks (no file deletion).
+        shown = self._answer_remove_dialog("remove")
+        self.window.buttons["toolbar_remove"].invoke()
+        self.assertEqual(len(shown), 1, "the toolbar Remove skipped the confirm dialog")
         self.assertEqual(rows.calls["remove"], ["a"],
-                         "the Remove toolbar button is not wired to the batch handler")
+                         "the Remove toolbar button is not wired to the confirm handler")
+        self.assertEqual(rows.delete_flags, [False])
 
     def test_batch_remove_asks_for_confirmation_before_deleting(self):
         rows = self._use_fake_rows(
@@ -1046,21 +1111,150 @@ class MainWindowTests(ServerTestCase):
         self.window.tree.selection_set(("a", "b"))
         self.window.tree.event_generate("<<TreeviewSelect>>")
 
-        with patch("amdownloader.ui.main_window.messagebox.askyesno",
-                   return_value=False) as ask:
-            self.window.buttons["toolbar_remove"].invoke()
-        ask.assert_called_once()
-        self.assertIn("2", ask.call_args.args[1],
+        shown = self._answer_remove_dialog("cancel")
+        self.window.buttons["toolbar_remove"].invoke()
+        self.assertEqual(len(shown), 1, "cancel case: no dialog was presented")
+        self.assertIn("2", shown[0]["text"],
                       "the confirmation does not name the selection count")
         self.assertEqual(rows.calls["remove"], [],
-                         "answering No still removed the downloads")
+                         "cancelling the dialog still removed the downloads")
 
-        with patch("amdownloader.ui.main_window.messagebox.askyesno",
-                   return_value=True) as ask:
-            self.window.buttons["toolbar_remove"].invoke()
-        ask.assert_called_once()
+        self._answer_remove_dialog("remove")
+        self.window.buttons["toolbar_remove"].invoke()
         self.assertEqual(rows.calls["remove"], ["a", "b"],
-                         "answering Yes did not remove every selected id")
+                         "confirming did not remove every selected id")
+        self.assertEqual(rows.delete_flags, [False, False])
+
+    def test_remove_dialog_can_delete_files_with_user_choice(self):
+        view = self._view("a", "complete")
+        path = Path(view.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        rows = self._use_fake_rows(view)
+        self.window._sync_rows()
+        self.window.tree.selection_set(("a",))
+        self._answer_remove_dialog("remove_delete")
+        self.window._on_remove()
+        self.assertEqual(rows.calls["remove"], ["a"])
+        self.assertEqual(rows.delete_flags, [True],
+                         "the dialog's delete-files choice never reached the controller")
+
+    def test_remove_dialog_disables_delete_box_when_nothing_on_disk(self):
+        # _view("a") points at a path that was never created: nothing on disk.
+        rows = self._use_fake_rows(self._view("a", "complete"))
+        self.window._sync_rows()
+        self.window.tree.selection_set(("a",))
+        shown = self._answer_remove_dialog("remove_delete")
+        self.window._on_remove()
+        self.assertEqual(len(shown), 1)
+        self.assertTrue(shown[0]["check"], "remove dialog has no delete-files checkbox")
+        self.assertTrue(shown[0]["disabled"],
+                        "the delete box must be disabled when nothing is on disk")
+        # A forced toggle on the disabled box must never turn into a delete request.
+        # (Tk's invoke flips even a disabled checkbutton's variable; the dialog's OK
+        # handler is what re-checks the widget state, and it must win.)
+        self.assertEqual(rows.calls["remove"], ["a"])
+        self.assertEqual(rows.delete_flags, [False])
+
+    def test_remove_dialog_defaults_to_unchecked(self):
+        view = self._view("a", "complete")
+        path = Path(view.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        rows = self._use_fake_rows(view)
+        self.window._sync_rows()
+        self.window.tree.selection_set(("a",))
+        shown = self._answer_remove_dialog("remove")
+        self.window._on_remove()
+        self.assertEqual(len(shown), 1)
+        self.assertTrue(shown[0]["check"], "remove dialog has no delete-files checkbox")
+        # ttk.Checkbutton.cget("variable") returns the Tcl variable NAME (a str), never a
+        # BooleanVar, so the box state is read through instate() while the dialog is alive.
+        self.assertFalse(shown[0]["selected"],
+                         "the delete-files box must start unchecked")
+        self.assertEqual(rows.calls["remove"], ["a"])
+        self.assertEqual(rows.delete_flags, [False],
+                         "the delete-files box must start unchecked")
+
+    def test_delete_key_opens_the_remove_dialog(self):
+        rows = self._use_fake_rows(self._view("a", "active"))
+        self.window._sync_rows()
+        self.window.tree.selection_set(("a",))
+        # bind() returns the widget's binding command (bindseq is not a Tkinter method);
+        # same idiom as the Control-a test below.
+        self.assertTrue(self.window.tree.bind("<Delete>"),
+                        "the table has no <Delete> binding")
+        shown = self._answer_remove_dialog("remove")
+        self.window._on_delete_key()
+        self.assertEqual(len(shown), 1, "<Delete> must confirm through the dialog")
+        self.assertEqual(rows.calls["remove"], ["a"])
+        self.assertEqual(rows.delete_flags, [False])
+
+    def test_context_menu_remove_confirms_and_untracks(self):
+        rows = self._use_fake_rows(self._view("a", "active"))
+        self.window._sync_rows()
+        self.window._menu_row = "a"
+        shown = self._answer_remove_dialog("remove")
+        self.window._run_menu_action("remove")
+        self.assertEqual(len(shown), 1, "the menu Remove skipped the confirm dialog")
+        self.assertEqual(rows.calls["remove"], ["a"])
+        self.assertEqual(rows.delete_flags, [False])
+
+    def test_context_menu_cancel_runs_no_controller_call(self):
+        rows = self._use_fake_rows(self._view("a", "active"))
+        self.window._sync_rows()
+        self.window._menu_row = "a"
+        self._answer_remove_dialog("cancel")
+        self.window._run_menu_action("remove")
+        self.assertEqual(rows.calls["remove"], [],
+                         "a cancelled removal still commanded the controller")
+
+    def test_open_file_menu_action_launches_the_finished_file(self):
+        view = self._view("a", "complete")
+        path = Path(view.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        self._use_fake_rows(view)
+        self.window._sync_rows()
+        self.window._menu_row = "a"
+        with patch("amdownloader.ui.main_window.os.startfile") as opener:
+            self.window._run_menu_action("open_file")
+        opener.assert_called_once_with(str(path))
+
+    def test_open_file_menu_action_refused_without_a_file(self):
+        self._use_fake_rows(self._view("a", "complete"))  # path never created
+        self.window._sync_rows()
+        self.window._menu_row = "a"
+        with patch("amdownloader.ui.main_window.os.startfile") as opener:
+            self.window._run_menu_action("open_file")
+        opener.assert_not_called()
+
+    def test_clear_completed_removes_only_finished_rows(self):
+        rows = self._use_fake_rows(
+            self._view("c1", "complete"), self._view("r", "active"),
+            self._view("c2", "complete"), self._view("p", "paused"))
+        self.window._sync_rows()
+        self.window._clear_completed()
+        self.assertEqual(rows.calls["remove"], ["c1", "c2"])
+        self.assertEqual(rows.delete_flags, [False, False],
+                         "Clear completed must never delete files")
+
+    def test_clear_completed_label_reports_the_count(self):
+        self._use_fake_rows(self._view("c1", "complete"), self._view("c2", "complete"),
+                            self._view("a", "active"))
+        self.window._sync_rows()
+        index = self.window._menu_indices["clear_completed"]
+        self.window._menu_row = "c1"
+        self.window._configure_menu()
+        label = str(self.window._row_menu.entrycget(index, "label"))
+        self.assertIn("2", label, f"the label does not name the count: {label!r}")
+        self.assertNotEqual(str(self.window._row_menu.entrycget(index, "state")),
+                            "disabled")
+        self.window._menu_row = "a"
+        self.window._configure_menu()
+        self.assertEqual(str(self.window._row_menu.entrycget(index, "state")),
+                         "disabled",
+                         "clear_completed must be greyed on a row that is not complete")
 
     def test_batch_actions_cover_every_matching_row(self):
         rows = self._use_fake_rows(
@@ -1074,8 +1268,8 @@ class MainWindowTests(ServerTestCase):
         self.assertEqual(rows.calls["pause"], ["a", "b"])
         self.window._on_resume()
         self.assertEqual(rows.calls["resume"], ["c", "d", "e"])
-        with patch("amdownloader.ui.main_window.messagebox.askyesno", return_value=True):
-            self.window._on_remove()
+        self._answer_remove_dialog("remove")
+        self.window._on_remove()
         self.assertEqual(rows.calls["remove"], ["a", "b", "c", "d", "e", "f"])
 
     def test_batch_action_continues_after_one_controller_rejection(self):
@@ -1317,17 +1511,23 @@ class MainWindowTests(ServerTestCase):
     def test_menu_state_truth_table(self):
         cases = {
             "queued":   {"start_now": True, "move_up": True, "move_down": True,
-                         "retry": False, "show_error": False},
+                         "retry": False, "show_error": False, "open_file": False,
+                         "remove": True, "clear_completed": False},
             "active":   {"start_now": False, "move_up": False, "move_down": False,
-                         "retry": False, "show_error": False},
+                         "retry": False, "show_error": False, "open_file": False,
+                         "remove": True, "clear_completed": False},
             "paused":   {"start_now": True, "move_up": False, "move_down": False,
-                         "retry": False, "show_error": False},
+                         "retry": False, "show_error": False, "open_file": False,
+                         "remove": True, "clear_completed": False},
             "failed":   {"start_now": False, "move_up": False, "move_down": False,
-                         "retry": True, "show_error": False},
+                         "retry": True, "show_error": False, "open_file": False,
+                         "remove": True, "clear_completed": False},
             "canceled": {"start_now": False, "move_up": False, "move_down": False,
-                         "retry": True, "show_error": False},
+                         "retry": True, "show_error": False, "open_file": False,
+                         "remove": True, "clear_completed": False},
             "complete": {"start_now": False, "move_up": False, "move_down": False,
-                         "retry": False, "show_error": False},
+                         "retry": False, "show_error": False, "open_file": False,
+                         "remove": True, "clear_completed": True},
         }
         self.assertEqual(set(MENU_ACTIONS),
                          {action for per_state in cases.values() for action in per_state})
@@ -1340,6 +1540,15 @@ class MainWindowTests(ServerTestCase):
             self.assertFalse(_menu_state(action, None), f"{action} with no row")
         with_error = replace(self._view("v", "failed"), error="403 forbidden")
         self.assertTrue(_menu_state("show_error", with_error))
+        # open_file needs the finished file to actually exist on disk.
+        real = self.tmp / "downloads" / "on-disk.bin"
+        real.parent.mkdir(parents=True, exist_ok=True)
+        real.write_bytes(b"x")
+        on_disk = replace(self._view("v", "complete"), path=str(real))
+        self.assertTrue(_menu_state("open_file", on_disk))
+        not_done = replace(on_disk, state="paused")
+        self.assertFalse(_menu_state("open_file", not_done),
+                         "open_file must not be offered for an unfinished download")
 
     def test_menu_actions_only_fire_for_the_enabled_states(self):
         self._use_fake_rows(self._view("a", "active"), self._view("q", "queued"))
@@ -1577,6 +1786,136 @@ class MainWindowTests(ServerTestCase):
         self.assertIsNone(self.window._sha_poll_id, "close must clear the stored poll id")
         self.assertIn(poll_id, cancelled,
                       "close did not after_cancel the SHA-256 poll timer")
+
+    # -- v0.6.2: click-to-sort, text filter, stored geometry ------------------
+
+    def test_heading_click_sorts_by_size_ascending_then_descending(self):
+        """One heading click sorts the visible rows ascending; the second click reverses."""
+        self._use_fake_rows(
+            self._view("a", "queued", size=3 * 1024 * 1024),
+            self._view("b", "queued", size=1 * 1024 * 1024),
+            self._view("c", "queued", size=2 * 1024 * 1024),
+        )
+        self.window._sync_rows()
+        self.assertEqual(self.window.tree.get_children(), ("a", "b", "c"),
+                         "without a sort the controller order must be kept")
+        self.window._on_sort("size")
+        self.assertEqual(self.window.tree.get_children(), ("b", "c", "a"),
+                         "the first size click must sort ascending by byte count")
+        self.window._on_sort("size")
+        self.assertEqual(self.window.tree.get_children(), ("a", "c", "b"),
+                         "the second click on the same column must reverse the order")
+
+    def test_sorting_keeps_the_selected_row_selected(self):
+        """A sort that moves a row must not silently drop the selection or the details pane."""
+        self._use_fake_rows(
+            self._view("a", "queued", size=3 * 1024 * 1024),
+            self._view("b", "queued", size=2 * 1024 * 1024),
+            self._view("c", "queued", size=1 * 1024 * 1024),
+        )
+        self.window._sync_rows()
+        self.window.tree.selection_set(("b",))
+        self.window._on_sort("size")
+        self.assertEqual(self.window.tree.get_children(), ("c", "b", "a"),
+                         "the sort did not actually reorder the rows")
+        self.assertEqual(set(self.window.tree.selection()), {"b"},
+                         "a sort dropped the selection")
+        self.window._update_details()
+        self.assertEqual(self.window._detail_vars["file"].get(), "b.bin",
+                         "the details pane lost the row that survived the sort")
+
+    def test_only_one_heading_carries_the_sort_arrow(self):
+        """Exactly one heading shows an arrow, it follows the active column, and it never stacks."""
+        columns = [name for name, _key, _width, _stretch in COLUMNS]
+        self.window._on_sort("name")
+        texts = {name: str(self.window.tree.heading(name)["text"]) for name in columns}
+        self.assertEqual([n for n in columns if texts[n].endswith("▲")], ["name"],
+                         f"expected exactly one ascending arrow: {texts}")
+        self.assertEqual([n for n in columns if texts[n].endswith("▼")], [])
+        self.assertEqual(texts["name"], TEXT["column_name"] + " ▲",
+                         "the arrow must be appended to the untouched base heading text")
+        self.window._on_sort("name")
+        texts = {name: str(self.window.tree.heading(name)["text"]) for name in columns}
+        self.assertEqual([n for n in columns if texts[n].endswith("▲")], [],
+                         "an ascending arrow survived the direction toggle")
+        self.assertEqual([n for n in columns if texts[n].endswith("▼")], ["name"],
+                         f"expected exactly one descending arrow: {texts}")
+        self.assertEqual(texts["name"], TEXT["column_name"] + " ▼")
+
+    def test_filter_entry_hides_rows_and_clearing_restores_them(self):
+        """The entry's StringVar + handler filter the snapshot; Clear brings every row back."""
+        rows = self._use_fake_rows(
+            self._view("alpha", "queued"), self._view("beta", "queued"))
+        self.window._sync_rows()
+        self.assertEqual(self.window.tree.get_children(), ("alpha", "beta"))
+        # The real wiring: the entry binds <KeyRelease> to the handler, and the handler reads
+        # the entry's own tk.StringVar (main_window._build_table names it _filter_text).
+        self.assertTrue(self.window.filter_entry.bind("<KeyRelease>"),
+                        "the filter entry has no <KeyRelease> binding")
+        self.window._filter_text.set("beta")
+        self.window._on_filter_change()
+        self.assertEqual(self.window.tree.get_children(), ("beta",))
+        self.assertEqual(rows.list_calls, 1,
+                         "typing in the filter re-read the controller snapshot")
+        self.window._on_filter_clear()
+        self.assertEqual(self.window.tree.get_children(), ("alpha", "beta"))
+        self.assertEqual(self.window._filter_text.get(), "")
+
+    def test_filter_with_no_match_shows_the_empty_state_line(self):
+        """The no-match line is grid-shown only for a non-blank filter over zero visible rows.
+
+        The suite runs on a withdrawn root, where winfo_ismapped() is 0 for EVERY child, so
+        the observable is grid_info(): non-empty while the label is grid-managed, {} after
+        grid_remove() (verified against this Tk build before writing the test).
+        """
+        rows = self._use_fake_rows(self._view("only", "queued"))
+        self.window._sync_rows()
+        self.assertEqual(self.window._empty_label.grid_info(), {},
+                         "the empty-state line is managed before any filter is typed")
+        self.window._filter_text.set("nothing-matches-this")
+        self.window._on_filter_change()
+        self.root.update()
+        self.assertEqual(self.window.tree.get_children(), ())
+        self.assertTrue(self.window._empty_label.grid_info(),
+                        "a filter matching nothing did not show the no-match line")
+        self.assertEqual(str(self.window._empty_label.cget("text")), TEXT["filter_no_match"])
+        self.window._on_filter_clear()
+        self.root.update()
+        self.assertEqual(self.window._empty_label.grid_info(), {},
+                         "clearing the filter left the no-match line on screen")
+        # An empty table with a blank filter is the normal idle state, never a "no match".
+        rows.views = []
+        self.window._sync_rows()
+        self.assertEqual(self.window.tree.get_children(), ())
+        self.window._filter_text.set("")
+        self.window._on_filter_change()
+        self.root.update()
+        self.assertEqual(self.window._empty_label.grid_info(), {},
+                         "a blank filter over zero rows showed the no-match line")
+
+    def test_apply_geometry_restores_stored_size_and_rejects_too_small(self):
+        """A stored geometry at/above the minimums is applied verbatim; 400x300 is not.
+
+        Observable chosen: the string passed to ``root.geometry`` (recorded by the patch
+        below).  A withdrawn root never honours a geometry request, so winfo_geometry()
+        still reads "55x19+0+0" after root.geometry("1100x700+10+10") - measured on this
+        Tk build - and could not carry the assertion.
+        """
+        applied = []
+        with patch.object(self.root, "geometry", applied.append):
+            self.window.settings = replace(self.settings, window_geometry="1100x700+10+10")
+            self.window._apply_geometry()
+            self.assertEqual(applied, ["1100x700+10+10"],
+                             "_apply_geometry ignored a valid stored geometry")
+            self.window.settings = replace(self.settings, window_geometry="400x300")
+            self.window._apply_geometry()
+        self.assertEqual(len(applied), 2, "the below-minimum case did not apply a fallback")
+        fallback = applied[1]
+        self.assertNotEqual(fallback, "400x300", "a below-minimum stored size was applied")
+        match = re.fullmatch(r"(\d{1,4})x(\d{1,4})", fallback)
+        self.assertIsNotNone(match, f"unexpected fallback geometry: {fallback!r}")
+        self.assertGreaterEqual(int(match.group(1)), MIN_WIDTH, fallback)
+        self.assertGreaterEqual(int(match.group(2)), MIN_HEIGHT, fallback)
 
 
 class QueueBusyTests(unittest.TestCase):

@@ -151,7 +151,12 @@ class DownloadRepository:
         )
 
     def delete_download(self, download_id: str) -> None:
-        self.db.execute("DELETE FROM downloads WHERE id=?", (download_id,))
+        # Delete the segment rows explicitly in the same transaction: schemas
+        # created before foreign keys were enabled may lack ON DELETE CASCADE,
+        # and relying on the cascade would orphan rows in those databases.
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM segments WHERE download_id=?", (download_id,))
+            conn.execute("DELETE FROM downloads WHERE id=?", (download_id,))
 
     # -- segments ----------------------------------------------------------
 

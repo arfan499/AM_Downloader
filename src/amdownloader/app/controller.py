@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
 import threading
 import time
 from collections import deque
@@ -34,6 +35,7 @@ from amdownloader.engine.download import (
 )
 from amdownloader.engine.httpc import _redact_password
 from amdownloader.engine.planner import DownloadPlan, probe
+from amdownloader.engine.playlist import stream_paths
 from amdownloader.engine.segmenter import SegmentTask
 from amdownloader.fs.naming import filename_from_url, safe_target, sanitize_filename, unique_path
 from amdownloader.store.db import Database
@@ -57,6 +59,73 @@ MAX_BATCH = 200
 _ADD_RESULTS_CAP = 512
 #: UI-only pseudo state published by :meth:`DownloadController.remove`.
 STATE_REMOVED = "removed"
+#: Attempts made to delete one path before giving up.  A runner thread winding
+#: down can hold a Windows file lock for a short while after the stop request,
+#: so a first-pass ``PermissionError`` is transient, not fatal.
+_DELETE_ATTEMPTS = 10
+#: Seconds between delete attempts (read at call time so tests can shrink it).
+_DELETE_RETRY_DELAY = 0.1
+
+
+def _remove_path_with_retry(path: str, is_tree: bool = False) -> str | None:
+    """Delete one path, retrying transient locks.  Never raises.
+
+    Returns ``None`` when the path is gone afterwards (including when it never
+    existed: an absent file is nothing to do, not a failure) and a
+    ``"TypeName: message"`` reason string when it could not be removed.  With
+    ``is_tree`` the path is removed recursively, but only if it is a real
+    directory: a symlink there is refused, never followed.
+    """
+    attempts = max(1, int(_DELETE_ATTEMPTS))
+    delay = max(0.0, float(_DELETE_RETRY_DELAY))
+    reason: str | None = None
+    for attempt in range(attempts):
+        try:
+            if is_tree:
+                if os.path.islink(path):
+                    return "refusing to delete a symlinked directory"
+                if not os.path.isdir(path):
+                    if not os.path.lexists(path):
+                        return None
+                    return "refusing to delete: expected a directory"
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+            return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+        if attempt + 1 < attempts and delay:
+            time.sleep(delay)
+    return reason
+
+
+def _record_file_targets(record: DownloadRecord) -> list[tuple[str, bool]]:
+    """Every path a record owns, in delete order, as ``(path, is_tree)``.
+
+    Built only from the record's own stored paths — never from UI-supplied
+    text — so a tampered view cannot aim deletion elsewhere.  The stream spool
+    directory and checkpoint are derived from the part path; when the record
+    never got one, the derived names would be meaningless, so they are skipped.
+    """
+    candidates: list[tuple[str, bool]] = []
+    if record.final_path:
+        candidates.append((str(record.final_path), False))
+    if record.part_path:
+        candidates.append((str(record.part_path), False))
+        spool_dir, checkpoint = stream_paths(record.part_path)
+        candidates.append((str(spool_dir), True))
+        candidates.append((str(checkpoint), False))
+    targets: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for path, is_tree in candidates:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append((path, is_tree))
+    return targets
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +202,29 @@ class _ProgressSink:
         rows = [(int(task.idx), int(task.start), int(task.end), int(task.pos), bool(task.done))
                 for task in tasks]
         self._ops.put(("progress", self._download_id, rows, int(total_bytes)))
+
+
+def _delete_record_files(record: DownloadRecord) -> tuple[int, list[str]]:
+    """Delete every file the record owns; returns ``(removed_count, failures)``.
+
+    ``failures`` holds ``"path: reason"`` strings.  A directory at one of the
+    file slots is refused rather than deleted: only the stream spool directory
+    derived from the part path may be removed as a tree.
+    """
+    removed = 0
+    failures: list[str] = []
+    for path, is_tree in _record_file_targets(record):
+        if not is_tree and os.path.isdir(path) and not os.path.islink(path):
+            failures.append(f"{path}: refusing to delete an unexpected directory")
+            continue
+        existed = os.path.lexists(path)
+        reason = _remove_path_with_retry(path, is_tree=is_tree)
+        if reason is None:
+            if existed:
+                removed += 1
+        else:
+            failures.append(f"{path}: {reason}")
+    return removed, failures
 
 
 class DownloadController:
@@ -305,8 +397,9 @@ class DownloadController:
         except Exception:  # pragma: no cover - scrubbing must never swallow the failure
             return message
 
-    def remove(self, download_id: str) -> None:
-        self._commands.put(("remove", download_id))
+    def remove(self, download_id: str, delete_files: bool = False) -> None:
+        """Untrack a download; with ``delete_files`` also remove its own files."""
+        self._commands.put(("remove", download_id, bool(delete_files)))
 
     def set_max_concurrent(self, value: int) -> None:
         self._commands.put(("max_concurrent", int(value)))
@@ -400,7 +493,7 @@ class DownloadController:
             elif kind == "retry":
                 self._cmd_retry(item[1])
             elif kind == "remove":
-                self._cmd_remove(item[1])
+                self._cmd_remove(item[1], item[2] if len(item) > 2 else False)
             elif kind == "max_concurrent":
                 self._max_concurrent = max(MIN_CONCURRENT,
                                            min(MAX_CONCURRENT, int(item[1])))
@@ -644,7 +737,7 @@ class DownloadController:
         self._set_view(link)
         self.bus.publish(StateChanged(download_id, "canceled"))
 
-    def _cmd_remove(self, download_id: str) -> None:
+    def _cmd_remove(self, download_id: str, delete_files: bool = False) -> None:
         assert self._repo is not None
         link = self._links.pop(download_id, None)
         if link is None:
@@ -655,6 +748,15 @@ class DownloadController:
                 link.engine.request_stop()
         if download_id in self._pending:
             self._pending.remove(download_id)
+        # Files are deleted before the row so the record's own paths are still
+        # the source of truth; a failed delete never blocks untracking.
+        if delete_files:
+            removed, failures = _delete_record_files(link.record)
+            name = os.path.basename(str(link.record.final_path)) or download_id
+            summary = f"remove {name}: deleted {removed} item(s)"
+            if failures:
+                summary += f", {len(failures)} failed: " + "; ".join(failures)
+            self.bus.publish(LogLine(self._scrub(summary), download_id))
         self._repo.delete_download(download_id)
         with self._lock:
             self._views.pop(download_id, None)

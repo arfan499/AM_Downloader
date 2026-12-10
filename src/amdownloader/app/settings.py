@@ -87,6 +87,12 @@ class Settings:
     host_profiles: dict = field(default_factory=dict)
     #: Sort new downloads into ``<folder>\\<Category>`` subfolders by the final file extension.
     auto_organise: bool = False
+    #: Last window geometry as Tk reports it, ``WIDTHxHEIGHT`` optionally followed by
+    #: ``+X+Y``/``-X-Y`` offsets (a saved position on a monitor that no longer exists is
+    #: rejected at apply time).  "" = never saved / unparseable, fall back to the computed
+    #: default size.  Normalised by :func:`_normalize_geometry` so a hand-edited config can
+    #: never make the window unopenable.
+    window_geometry: str = ""
 
     def normalized(self) -> "Settings":
         """Return a copy with every field inside its legal range."""
@@ -113,7 +119,25 @@ class Settings:
             on_queue_finish=_normalize_queue_action(self.on_queue_finish),
             host_profiles=_normalize_host_profiles(self.host_profiles),
             auto_organise=bool(self.auto_organise),
+            window_geometry=_normalize_geometry(self.window_geometry),
         )
+
+
+#: Accepted shapes of ``Settings.window_geometry``: ``WIDTHxHEIGHT`` (1-4 digits each) with an
+#: optional ``[+-]OFFSET`` position (allowing a negative value for right/bottom-of-screen
+#: anchoring).  Anything else - a hand-edited string, a stray list - normalises to "".
+_GEOMETRY_RE = re.compile(r"^\d{1,4}x\d{1,4}([+-]-?\d{1,5}){0,2}$")
+
+
+def _normalize_geometry(value: object) -> str:
+    """Return *value* when it is a safe geometry string, else ``""``.
+
+    Only the SHAPE is checked here (never the numbers), because a malformed or absurd value
+    from a hand-edited ``config.json`` must fall back to the default size rather than be
+    trusted into ``root.geometry`` and hide the window off-screen or make it unresizable.
+    """
+    text = str(value or "").strip()
+    return text if _GEOMETRY_RE.match(text) else ""
 
 
 def _normalize_queue_action(value: object) -> str:

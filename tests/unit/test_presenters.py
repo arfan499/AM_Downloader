@@ -9,21 +9,130 @@ from __future__ import annotations
 import ast
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import amdownloader.ui.presenters as presenters
 from amdownloader.ui.presenters import (
+    SORT_COLUMNS,
     eta_seconds,
     format_eta,
     format_size,
     format_speed,
     host_label,
+    matches_filter,
     name_label,
     percent_text,
     percent_value,
     size_pair,
+    sort_key,
     state_label,
     status_text,
 )
+
+
+def _view(**kwargs):
+    """A minimal row carrying the fields sort_key/matches_filter read, with safe defaults."""
+    base = dict(id="x", name="x.bin", path=r"C:\d\x.bin", url="https://example.com/x.bin",
+                host="example.com", size=100, downloaded=0, state="active", conns=4)
+    base.update(kwargs)
+    return SimpleNamespace(**base)
+
+
+def _live(**kwargs):
+    base = dict(downloaded=0, total=100, speed=0.0, active_workers=0)
+    base.update(kwargs)
+    return SimpleNamespace(**base)
+
+
+class SortKeyTestCase(unittest.TestCase):
+    def test_text_columns_are_case_insensitive(self):
+        # name/state/host sort by their display text, folded so case never matters.  The name
+        # column comes from the path's basename, so the path is what varies here.
+        self.assertLess(sort_key("name", _view(path=r"C:\d\Alpha.bin"), None),
+                        sort_key("name", _view(path=r"C:\d\beta.bin"), None))
+        self.assertEqual(sort_key("name", _view(path=r"C:\d\A.bin"), None),
+                         sort_key("name", _view(path=r"C:\d\a.bin"), None))
+        self.assertLess(sort_key("host", _view(host="a.com"), None),
+                        sort_key("host", _view(host="B.com"), None))
+        self.assertLess(sort_key("state", _view(state="active"), None),
+                        sort_key("state", _view(state="queued"), None))
+
+    def test_size_puts_none_last_ascending(self):
+        # None is the last group in ascending order; known sizes sort by byte count.
+        known = sort_key("size", _view(size=500), None)
+        none = sort_key("size", _view(size=None), None)
+        self.assertLess(known, none)
+        self.assertLess(sort_key("size", _view(size=1), None), known)
+
+    def test_progress_treats_unknown_total_as_zero(self):
+        # An unknown total (None) is 0.0, not an error; a known fraction sorts above it.
+        self.assertEqual(sort_key("progress", _view(size=None, downloaded=10),
+                                  _live(total=None, downloaded=10)), (0.0,))
+        self.assertLess(sort_key("progress", _view(), _live(downloaded=1, total=100)),
+                        sort_key("progress", _view(), _live(downloaded=90, total=100)))
+
+    def test_speed_and_conns_fall_back_without_a_sample(self):
+        self.assertEqual(sort_key("speed", _view(), None), (0.0,))
+        self.assertEqual(sort_key("speed", _view(), _live(speed=2048.0)), (2048.0,))
+        # conns uses the live active workers, else the configured view.conns.
+        self.assertEqual(sort_key("conns", _view(conns=8), _live(active_workers=3)), (3,))
+        self.assertEqual(sort_key("conns", _view(conns=8), None), (8,))
+
+    def test_eta_unknown_sorts_last(self):
+        # No sample / unknown total / no speed all mean "unknown remaining" = +inf.
+        self.assertEqual(sort_key("eta", _view(), None), (float("inf"),))
+        self.assertLess(sort_key("eta", _view(), _live(downloaded=50, total=100, speed=10.0)),
+                        sort_key("eta", _view(), _live(downloaded=50, total=100, speed=0.0)))
+
+    def test_no_column_ever_raises_or_mixes_types(self):
+        # Rows with None sizes, unknown totals and missing samples must be sortable together.
+        rows = [
+            _view(size=None, state="queued"),
+            _view(size=0, state="active"),
+            _view(size=10_000, state="complete"),
+        ]
+        lives = [None, _live(total=None, speed=None, active_workers=None),
+                 _live(downloaded=1, total=10, speed=5.0, active_workers=2)]
+        for column in SORT_COLUMNS:
+            keys = [sort_key(column, row, lives[i % len(lives)])
+                    for i, row in enumerate(rows)]
+            # every key is a tuple; sorting the whole set never raises a TypeError.
+            self.assertTrue(all(isinstance(k, tuple) for k in keys),
+                            f"{column} must return a tuple")
+            self.assertEqual(len(sorted(keys)), len(keys),
+                             f"{column} produced incomparable keys")
+
+    def test_two_different_columns_both_return_tuples(self):
+        # The caller concatenates a (name, id) tiebreaker, so each key must be a tuple.
+        for column in SORT_COLUMNS:
+            key = sort_key(column, _view(), _live())
+            self.assertIsInstance(key, tuple, f"{column} key must be a tuple")
+            # concatenating with the tiebreaker stays comparable to itself.
+            combined = key + ("a", "x")
+            self.assertEqual(sorted([combined, combined]), [combined, combined])
+
+
+class MatchesFilterTestCase(unittest.TestCase):
+    def test_empty_needle_matches_everything(self):
+        for needle in ("", "   ", None):
+            self.assertTrue(matches_filter(_view(name="whatever"), needle))
+
+    def test_case_insensitive_name_match(self):
+        # The name column is the path's basename: matching it (case-insensitively) is enough
+        # even when the host and URL do not contain the needle.
+        view = _view(path=r"C:\files\Report.PDF", host="a.com", url="https://a.com/1")
+        self.assertTrue(matches_filter(view, "report"))
+        self.assertTrue(matches_filter(view, "REPORT.PDF"))
+        self.assertTrue(matches_filter(_view(path=r"C:\d\BigFile.zip"), "bigfile"))
+
+    def test_host_and_url_match(self):
+        self.assertTrue(matches_filter(_view(host="cdn.example.com"), "EXAMPLE"))
+        self.assertTrue(matches_filter(_view(url="https://a.com/deep/path?q=1"), "deep"))
+
+    def test_path_matches_but_unrelated_does_not(self):
+        self.assertTrue(matches_filter(_view(path="C:\\Downloads\\movie.mp4"), "downloads"))
+        self.assertFalse(matches_filter(_view(name="a.bin", path="C:\\d\\a.bin",
+                                              host="a.com", url="https://a.com/a"), "zzz"))
 
 
 class SizeFormattingTestCase(unittest.TestCase):

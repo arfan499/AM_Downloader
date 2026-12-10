@@ -1,4 +1,4 @@
-AM Downloader 0.6.1 - Windows
+AM Downloader 0.6.2 - Windows
 =============================
 
 Designed and developed by Arfan Mahmood (Pakistan)

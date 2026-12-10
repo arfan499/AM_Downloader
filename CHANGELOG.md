@@ -2,6 +2,47 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.2 - 2026-12-10
+
+### Added
+- **Delete from the list, or from the disk as well.** Remove now opens a dialog for one row or
+  many, showing how many rows are selected and how many bytes are actually on disk. An "Also
+  delete the files from disk" box starts unchecked and is disabled when there is nothing to
+  delete. Ticked, it removes the finished file, the `.amdl-part` in-progress file, the stream
+  checkpoint and the `.stream` spool directory. Unticked, nothing on disk is touched, exactly as
+  before.
+- **The Delete key.** Press Delete on the table to open the same dialog. Toolbar, right-click
+  Remove and the keyboard all go through it.
+- **Clear completed.** A row-menu action that removes every finished download at once, showing
+  the count in the menu label. It follows the same dialog, so files stay on disk unless you say
+  otherwise.
+- **Open file.** A row-menu action on a finished download that launches the file itself, next to
+  the existing double-click, which still opens the containing folder.
+- **Click-to-sort columns.** Click any heading to sort by it, click again to reverse; the active
+  column shows a single arrow. Sorting is stable, so a row never moves between two refreshes
+  when the sort values are equal.
+- **Filter box.** A text box above the table narrows the list as you type, matching the name,
+  path, host or URL case-insensitively, combined with the category pane. Clearing it restores
+  everything, and a filter that matches nothing says so instead of showing an empty table.
+- **Remembered window size and position.** The window reopens where you left it. A saved size
+  below the minimum, or a position that is no longer on any screen, is ignored so a stale value
+  can never hide the window.
+
+### Fixed
+- **Orphaned segment rows.** Deleting a download left its resume rows in the `segments` table
+  forever. They are now deleted in the same transaction as the download record. Existing
+  databases are not touched; only new deletions are cascade-clean.
+- **Deletion while a download is running.** Removing an active download stops its engine first
+  and retries a file handle that is still open a bounded number of times, so a running download
+  is deleted instead of half-deleted. A single file that cannot be removed is reported per file
+  and never aborts the rest of the batch.
+- **Deletion is bounded to the download's own paths.** Only paths read from that download's
+  database record can be deleted. A directory found at a file slot is refused and reported, and
+  the only directory ever removed recursively is the engine's own derived `.stream` spool
+  directory, so a folder you chose as a destination cannot be wiped.
+- The delete summary counts `item(s)` rather than `file(s)`, because the spool directory is one
+  of them.
+
 ## 0.6.1 — 2026-12-10
 
 ### Added

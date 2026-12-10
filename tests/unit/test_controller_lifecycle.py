@@ -730,5 +730,235 @@ class ControllerChecksumTests(unittest.TestCase):
         self.assertEqual(after.state, "active")
 
 
+class ControllerRemoveFilesTests(unittest.TestCase):
+    """The remove command: untracking, optional file deletion, and failure isolation.
+
+    Same synchronous-pump fixture as :class:`ControllerQueueCommandTests`.  Every path
+    the deletion may touch lives under a private temp dir; the controller derives them
+    from the record alone (never from UI text), which is why these tests build files on
+    the record's own final/part/spool/checkpoint slots.  ``_DELETE_ATTEMPTS`` and
+    ``_DELETE_RETRY_DELAY`` are read at call time, so the failure tests patch them and
+    never sleep a real second.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-rm-")
+        self.addCleanup(self._tmp.cleanup)
+        settings = Settings(default_folder=self._tmp.name).normalized()
+        db_path = os.path.join(self._tmp.name, "state.db")
+        self.controller = DownloadController(EventBus(), settings=settings, db_path=db_path)
+        self.controller._db = Database(db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+
+    def _pump(self) -> None:
+        while True:
+            try:
+                item = self.controller._commands.get_nowait()
+            except queue.Empty:
+                return
+            self.controller._handle(item)
+
+    def _added(self, url: str) -> str:
+        self.controller.add(url)
+        self._pump()
+        (download_id,) = list(self.controller._links)
+        return download_id
+
+    def _materialise(self, download_id: str) -> tuple[str, str, str, str]:
+        """Create final, part, spool directory (one file inside) and checkpoint."""
+        from amdownloader.engine.playlist import stream_paths
+
+        record = self.controller._repo.get_download(download_id)
+        final = str(record.final_path)
+        part = str(record.part_path)
+        spool, checkpoint = stream_paths(part)
+        spool, checkpoint = str(spool), str(checkpoint)
+        with open(final, "wb") as handle:
+            handle.write(b"final bytes")
+        with open(part, "wb") as handle:
+            handle.write(b"part bytes")
+        os.makedirs(spool)
+        with open(os.path.join(spool, "part-000001.bin"), "wb") as handle:
+            handle.write(b"chunk")
+        with open(checkpoint, "wb") as handle:
+            handle.write(b"{}")
+        return final, part, spool, checkpoint
+
+    def _events(self):
+        return self.controller.bus.poll()
+
+    # -- (a) default: untrack only, (h) public call without the second argument --
+
+    def test_remove_without_flag_keeps_every_file_and_drops_the_row(self) -> None:
+        from amdownloader.app.events import LogLine, StateChanged
+
+        download_id = self._added("https://example.com/keep.bin")
+        paths = self._materialise(download_id)
+        self._events()  # drain the queued StateChanged
+        self.controller.remove(download_id)  # public API, no second argument
+        self._pump()
+        for path in paths:
+            self.assertTrue(os.path.lexists(path), f"{path} must survive a plain untrack")
+        self.assertTrue(os.path.isdir(spool_dir := paths[2]), f"{spool_dir} must survive")
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        self.assertNotIn(download_id, self.controller._links)
+        self.assertNotIn(download_id, self.controller._views)
+        events = self._events()
+        self.assertEqual([event for event in events if isinstance(event, LogLine)], [],
+                         "a plain untrack must not publish a deletion summary")
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+    # -- (b) delete_files=True removes all four owned artifacts ---------------
+
+    def test_remove_with_delete_files_removes_final_part_spool_and_checkpoint(self) -> None:
+        from amdownloader.app.events import LogLine, StateChanged
+
+        download_id = self._added("https://example.com/gone.bin")
+        final, part, spool, checkpoint = self._materialise(download_id)
+        self._events()
+        self.controller.remove(download_id, True)
+        self._pump()
+        for path in (final, part, checkpoint):
+            self.assertFalse(os.path.lexists(path), f"{path} must be deleted")
+        self.assertFalse(os.path.isdir(spool), "the stream spool directory must be removed")
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        events = self._events()
+        logs = [event for event in events if isinstance(event, LogLine)]
+        self.assertEqual(len(logs), 1, "exactly one summary line per removal")
+        self.assertIn("deleted 4 item(s)", logs[0].message)
+        self.assertNotIn("failed", logs[0].message)
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+    # -- (c) missing paths are nothing to do, not a failure -------------------
+
+    def test_remove_with_delete_files_is_quiet_when_nothing_exists(self) -> None:
+        from amdownloader.app.events import LogLine, StateChanged
+
+        download_id = self._added("https://example.com/never.bin")  # no file was created
+        self._events()
+        self.controller.remove(download_id, True)  # must not raise
+        self._pump()
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        events = self._events()
+        logs = [event for event in events if isinstance(event, LogLine)]
+        self.assertEqual(len(logs), 1)
+        self.assertIn("deleted 0 item(s)", logs[0].message)
+        self.assertNotIn("failed", logs[0].message)
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+    # -- (d) a directory at a file slot is refused, never deleted -------------
+
+    def test_directory_at_the_final_slot_is_refused_and_the_row_still_goes(self) -> None:
+        from amdownloader.app.events import LogLine, StateChanged
+
+        download_id = self._added("https://example.com/dir.bin")
+        record = self.controller._repo.get_download(download_id)
+        final = str(record.final_path)
+        os.makedirs(final)
+        self._events()
+        self.controller.remove(download_id, True)
+        self._pump()
+        self.assertTrue(os.path.isdir(final),
+                        "a directory at a file slot must never be deleted")
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        events = self._events()
+        logs = [event for event in events if isinstance(event, LogLine)]
+        self.assertEqual(len(logs), 1)
+        self.assertIn("deleted 0 item(s)", logs[0].message)
+        self.assertIn("1 failed", logs[0].message)
+        self.assertIn("refusing to delete an unexpected directory", logs[0].message)
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+    # -- (e) a locked file: row removed, failure reported, no escape ----------
+
+    def test_deletion_failure_removes_the_row_and_names_the_failure(self) -> None:
+        import amdownloader.app.controller as controller_mod
+        from amdownloader.app.events import LogLine, StateChanged
+        from unittest.mock import patch
+
+        download_id = self._added("https://example.com/locked.bin")
+        final, part, spool, checkpoint = self._materialise(download_id)
+        real_unlink = os.unlink
+
+        def locked(path, *args, **kwargs):
+            # Match by full path so spool-internal calls (any call style) still work.
+            if os.path.normcase(os.path.abspath(os.fspath(path))) == \
+                    os.path.normcase(os.path.abspath(final)):
+                raise PermissionError(13, "another process is using the file")
+            return real_unlink(path, *args, **kwargs)
+
+        self._events()
+        with patch.object(controller_mod, "_DELETE_ATTEMPTS", 2), \
+                patch.object(controller_mod, "_DELETE_RETRY_DELAY", 0.0), \
+                patch.object(os, "unlink", side_effect=locked):
+            self.controller.remove(download_id, True)
+            self._pump()
+        events = self._events()
+        logs = [event for event in events if isinstance(event, LogLine)]
+        self.assertEqual(len(logs), 1)
+        self.assertFalse(logs[0].message.startswith("controller:"),
+                         f"an exception escaped the handler: {logs[0].message}")
+        self.assertIn("deleted 3 item(s)", logs[0].message)
+        self.assertIn("1 failed", logs[0].message)
+        self.assertIn("PermissionError", logs[0].message)
+        self.assertTrue(os.path.lexists(final), "the locked file stays on disk")
+        self.assertFalse(os.path.lexists(part))
+        self.assertFalse(os.path.lexists(checkpoint))
+        self.assertFalse(os.path.isdir(spool))
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+    # -- (f) a running download is stopped before its row dies ----------------
+
+    def test_remove_of_a_running_download_stops_it_and_drops_the_row(self) -> None:
+        from amdownloader.app.events import StateChanged
+        from unittest.mock import Mock
+
+        download_id = self._added("https://example.com/live.bin")
+        link = self.controller._links[download_id]
+        link.running = True
+        engine = Mock()
+        link.engine = engine
+        self._events()
+        self.controller.remove(download_id, True)
+        self._pump()
+        self.assertTrue(link.stop.is_set(),
+                        "removing a running download must set its stop event")
+        engine.request_stop.assert_called_once_with()
+        self.assertNotIn(download_id, self.controller._links)
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        events = self._events()
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+    # -- (g) back-compatibility: the old two-tuple command ---------------------
+
+    def test_legacy_two_tuple_remove_command_removes_the_row(self) -> None:
+        from amdownloader.app.events import LogLine, StateChanged
+
+        download_id = self._added("https://example.com/legacy.bin")
+        self._events()
+        # Pre-delete_files command format, as an older queue replay would carry it.
+        # An IndexError here would surface as a "controller: ..." LogLine.
+        self.controller._handle(("remove", download_id))
+        self.assertIsNone(self.controller._repo.get_download(download_id))
+        events = self._events()
+        self.assertEqual([event for event in events if isinstance(event, LogLine)], [],
+                         "the legacy format must behave as delete_files=False")
+        states = [event.state for event in events if isinstance(event, StateChanged)]
+        self.assertEqual(states, ["removed"])
+
+
 if __name__ == "__main__":
     unittest.main()

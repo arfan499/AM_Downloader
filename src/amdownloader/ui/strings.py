@@ -90,6 +90,12 @@ TEXT: dict[str, str] = {    # window
     "category_completed": "Completed",
     "category_failed": "Failed",
     "category_count": "{label} ({count})",
+    # filter box above the download table (feature: filter downloads)
+    "filter_label": "Filter:",
+    "filter_placeholder": "Type to filter",
+    "filter_clear": "Clear",
+    "filter_no_match": "No downloads match the filter.",
+    "column_sort_hint": "Click to sort",
     # details pane
     "details_title": "Selected download",
     "details_file": "File:",
@@ -146,6 +152,9 @@ TEXT: dict[str, str] = {    # window
     "action_move_down": "Move down",
     "action_retry": "Retry now",
     "action_show_error": "Show error",
+    "action_open_file": "Open file",
+    "action_remove": "Remove",
+    "action_clear_completed": "Clear completed",
     "error_no_message": "No error recorded for this download.",
     # settings dialog
     "settings_title": "Settings",
@@ -239,9 +248,16 @@ TEXT: dict[str, str] = {    # window
     "status_sha_copied": "SHA-256 copied to the clipboard: {digest}",
     "status_sha_failed": "Could not compute the SHA-256: {message}",
     "batch_rejected": "{action} failed: {message}",
-    "remove_batch_confirm": "Remove {count} downloads from the list?\n\n"
-                            "Files already on disk are left untouched; this only forgets "
-                            "the download records and their resume state.",
+    # remove-confirmation dialog (ui/remove_dialog.py)
+    "remove_title": "Remove from list",
+    "remove_prompt_single": "Remove \u201c{name}\u201d from the list?",
+    "remove_prompt_many": "Remove these {count} downloads from the list?",
+    "remove_delete_files": "Also delete the downloaded files from disk",
+    "remove_no_files": "No files for these downloads are on disk.",
+    "remove_ok": "Remove",
+    "remove_cancel": "Cancel",
+    "clear_completed_count": "Clear completed ({count})",
+    "open_file_failed": "Could not open the file:\n{path}",
     "open_folder_failed": "Could not open the folder:\n{path}",
     "add_rejected": "The download was not added:\n{message}",
     "settings_rejected": "The settings were not saved:\n{message}",

@@ -299,6 +299,48 @@ class SettingsDefaultsTests(unittest.TestCase):
             self.assertIs(load_settings(config).auto_organise, True)
             self.assertIs(load_settings(Path(directory) / "absent.json").auto_organise, False)
 
+    def test_window_geometry_defaults_to_empty(self) -> None:
+        self.assertEqual(default_settings().window_geometry, "")
+
+    def test_window_geometry_survives_save_load_round_trip(self) -> None:
+        from amdownloader.app.settings import save_settings
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            save_settings(Settings(default_folder=directory,
+                                   window_geometry="1280x800+40+20"), config)
+            self.assertEqual(load_settings(config).window_geometry, "1280x800+40+20")
+            self.assertEqual(load_settings(Path(directory) / "absent.json").window_geometry, "")
+
+    def test_window_geometry_allows_negative_position(self) -> None:
+        from amdownloader.app.settings import save_settings
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            save_settings(Settings(default_folder=directory, window_geometry="1024x640-30-15"),
+                          config)
+            self.assertEqual(load_settings(config).window_geometry, "1024x640-30-15")
+
+    def test_window_geometry_normalises_malformed_to_empty(self) -> None:
+        from amdownloader.app.settings import save_settings
+        for junk in ("", "wide", "9999999x800", "800x600+xx", "1024x640++30",
+                     "not a geometry", "1024", "1024x640extra", "1024;640"):
+            self.assertEqual(Settings(default_folder="x", window_geometry=junk)
+                             .normalized().window_geometry, "",
+                             f"a hand-edited {junk!r} must normalise to empty")
+
+    def test_malformed_window_geometry_on_disk_falls_back_to_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"default_folder": directory,
+                                          "window_geometry": "hide the window"}),
+                              encoding="utf-8")
+            self.assertEqual(load_settings(config).window_geometry, "")
+
+    def test_non_string_window_geometry_is_rejected(self) -> None:
+        # A hand-edited config with a list/int must not crash normalisation or reach Tk.
+        for value in (123, ["1024", "640"], None):
+            self.assertEqual(Settings(default_folder="x", window_geometry=value)
+                             .normalized().window_geometry, "")
+
 
 if __name__ == "__main__":
     unittest.main()

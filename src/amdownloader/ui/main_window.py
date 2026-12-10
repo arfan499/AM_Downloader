@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -27,13 +28,15 @@ from amdownloader.app import update
 from amdownloader.app.controller import (MAX_BATCH, STATE_REMOVED, AddResult,
                                          DownloadController, DownloadView)
 from amdownloader.app.events import Event, Failed, Finished, LogLine, Progress, StateChanged
-from amdownloader.app.settings import Settings, ensure_api_token, save_settings
+from amdownloader.app.settings import (Settings, _normalize_geometry, ensure_api_token,
+                                       save_settings)
 from amdownloader.app.local_api import LocalApi
 from amdownloader.app.startup import set_enabled as set_start_with_windows
 from amdownloader.ui import presenters
 from amdownloader.ui.add_dialog import AddDialog
 from amdownloader.ui.about_dialog import AboutDialog
 from amdownloader.ui.pump import EventPump
+from amdownloader.ui.remove_dialog import RemoveDialog, summarise_targets
 from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.update_dialog import UpdateDialog, headline_for
 from amdownloader.ui.strings import TEXT
@@ -57,6 +60,12 @@ MIN_WIDTH = 900
 MIN_HEIGHT = 560
 BASE_WIDTH = 1024
 BASE_HEIGHT = 640
+#: Shape accepted when applying a stored geometry: ``WIDTHxHEIGHT`` with optional Tk offsets.
+#: Deliberately stricter than :func:`_normalize_geometry` (single-sign, 1-4 digit offsets): a
+#: value that passes normalisation but not this is treated as "no usable position" and falls
+#: back to the computed default, so a hand-edited geometry can never hide the window.
+_GEOMETRY_APPLY = re.compile(
+    r"^(\d{1,4})x(\d{1,4})(?:([+-])(\d{1,4}))?(?:([+-])(\d{1,4}))?$")
 #: Sidebar categories in display order, each with the model states it covers (empty = all).
 CATEGORY_STATES: dict[str, tuple[str, ...]] = {
     "all": (),
@@ -90,8 +99,16 @@ def queue_is_busy(views) -> bool:
     return any(getattr(view, "state", "") in BUSY_STATES for view in views)
 
 
-#: Actions offered by the row context menu, in menu order; a separator precedes ``retry``.
-MENU_ACTIONS: tuple[str, ...] = ("start_now", "move_up", "move_down", "retry", "show_error")
+#: Actions offered by the row context menu, in menu order; separators precede ``retry``
+#: and ``open_file``.
+MENU_ACTIONS: tuple[str, ...] = ("start_now", "move_up", "move_down", "retry", "show_error",
+                                 "open_file", "remove", "clear_completed")
+#: Context-menu entries grouped by separator (built in this order).
+MENU_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("start_now", "move_up", "move_down"),
+    ("retry", "show_error"),
+    ("open_file", "remove", "clear_completed"),
+)
 
 
 def _menu_state(action: str, view: DownloadView | None) -> bool:
@@ -100,6 +117,8 @@ def _menu_state(action: str, view: DownloadView | None) -> bool:
     Kept free of Tk so tests pin the whole truth table directly.  An action that this
     returns ``False`` for is greyed out in the menu, and :meth:`MainWindow._run_menu_action`
     refuses it again, so a disabled item can never act even if Tk fired its command.
+    ``clear_completed`` follows the clicked row (it is only offered on a completed row)
+    even though the action itself clears every completed download in the list.
     """
     if view is None:
         return False
@@ -111,6 +130,12 @@ def _menu_state(action: str, view: DownloadView | None) -> bool:
         return view.state in ("failed", "canceled")
     if action == "show_error":
         return bool(view.error)
+    if action == "open_file":
+        return view.state == "complete" and bool(view.path) and os.path.isfile(view.path)
+    if action == "remove":
+        return True
+    if action == "clear_completed":
+        return view.state == "complete"
     return False
 
 
@@ -364,6 +389,10 @@ class MainWindow:
         self._live: dict[str, Progress] = {}
         self._views: dict[str, DownloadView] = {}
         self._category_filter = "all"
+        # Click-to-sort state: the active column (None = controller order) and its direction.
+        # The pure sort tuple lives in presenters.sort_key; direction is applied by the caller.
+        self._sort_column: str | None = None
+        self._sort_desc = False
         self._closed = False
         self._refresh_id: str | None = None
         self._message = ""
@@ -414,7 +443,25 @@ class MainWindow:
     # -- construction ------------------------------------------------------
 
     def _apply_geometry(self) -> None:
-        """Size the window in real pixels so 150 % scaling does not clip the columns."""
+        """Restore a saved geometry when it is safe, otherwise size from the base dimensions.
+
+        A stored ``WIDTHxHEIGHT[+X+Y]`` is used only when :func:`_normalize_geometry` accepts its
+        shape, it meets the window minimums, and (when a position is present) that position is
+        still reachable on a screen; otherwise the computed default is applied, so neither a
+        hand-edited config nor a monitor that has since been unplugged can make the window
+        unopenable or invisible.
+        """
+        stored = _normalize_geometry(self.settings.window_geometry)
+        match = _GEOMETRY_APPLY.match(stored) if stored else None
+        if match is not None:
+            width = int(match.group(1))
+            height = int(match.group(2))
+            if width >= MIN_WIDTH and height >= MIN_HEIGHT and self._geometry_on_screen(match):
+                try:
+                    self.root.geometry(stored)
+                    return
+                except tk.TclError:  # pragma: no cover - Tk rejected it after all
+                    pass
         width = self.theme.px(BASE_WIDTH)
         height = self.theme.px(BASE_HEIGHT)
         try:
@@ -425,6 +472,30 @@ class MainWindow:
         except tk.TclError:  # pragma: no cover - headless Tk
             pass
         self.root.geometry(f"{max(MIN_WIDTH, width)}x{max(MIN_HEIGHT, height)}")
+
+    def _geometry_on_screen(self, match: "re.Match") -> bool:
+        """True when the geometry's position is still reachable on the reported screen.
+
+        With no position part the size alone is always usable.  An edge-anchored offset (a
+        leading ``-``) is measured from that edge by Tk and cannot land off-screen.  An absolute
+        ``+`` offset must have its top-left corner inside the primary screen, so a position
+        saved on a monitor that is no longer present falls back to the default size instead of
+        hiding the window off the edge.
+        """
+        xsign, xval, ysign, yval = (match.group(3), match.group(4),
+                                    match.group(5), match.group(6))
+        if xval is None and yval is None:
+            return True
+        try:
+            screen_width = self.root.winfo_screenwidth()
+            screen_height = self.root.winfo_screenheight()
+        except tk.TclError:  # pragma: no cover - headless Tk
+            return False
+        if xval is not None and xsign != "-" and not (0 <= int(xval) <= screen_width):
+            return False
+        if yval is not None and ysign != "-" and not (0 <= int(yval) <= screen_height):
+            return False
+        return True
 
     def _build(self) -> None:
         self.root.rowconfigure(1, weight=1)
@@ -476,50 +547,73 @@ class MainWindow:
     def _build_table(self) -> None:
         frame = ttk.Frame(self.root, padding=(8, 0, 8, 4))
         frame.grid(row=1, column=1, sticky="nsew")
-        frame.rowconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
         frame.columnconfigure(0, weight=1)
+
+        # Filter bar (feature: filter downloads).  It sits above the table in the same frame and
+        # only re-filters the in-memory snapshot via _reconcile_rows; a keystroke never calls
+        # controller.list().  The clear button empties the entry and re-reconciles.
+        filter_bar = ttk.Frame(frame)
+        filter_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(filter_bar, text=TEXT["filter_label"]).grid(row=0, column=0, sticky="w",
+                                                              padx=(0, 6))
+        self._filter_text = tk.StringVar(master=self.root)
+        self.filter_entry = ttk.Entry(filter_bar, textvariable=self._filter_text, width=32)
+        self.filter_entry.grid(row=0, column=1, sticky="w")
+        self.filter_entry.bind("<KeyRelease>", self._on_filter_change)
+        self.filter_entry.bind("<Escape>", lambda _e: self._on_filter_clear())
+        self._filter_clear_button = ttk.Button(filter_bar, text=TEXT["filter_clear"],
+                                               width=8, command=self._on_filter_clear)
+        self._filter_clear_button.grid(row=0, column=2, sticky="w", padx=(6, 0))
 
         columns = tuple(column[0] for column in COLUMNS)
         self.tree = ttk.Treeview(frame, columns=columns, show="headings",
                                  selectmode="extended")
         for name, heading_key, width, stretch in COLUMNS:
-            self.tree.heading(name, text=TEXT[heading_key], anchor="w")
+            self.tree.heading(name, text=TEXT[heading_key], anchor="w",
+                              command=lambda chosen=name: self._on_sort(chosen))
             self.tree.column(name, width=self.theme.px(width), minwidth=self.theme.px(width // 2),
                              anchor="w", stretch=stretch)
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.grid(row=1, column=0, sticky="nsew")
 
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        scrollbar.grid(row=1, column=1, sticky="ns")
 
         xscroll = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
         self.tree.configure(xscrollcommand=xscroll.set)
-        xscroll.grid(row=1, column=0, sticky="ew")
+        xscroll.grid(row=2, column=0, sticky="ew")
+
+        # One-line empty state, shown only when the active filter hides every row.  It lives in
+        # its own grid row and is grid_forget()'d while any row is visible, so it is cheap.
+        self._empty_label = ttk.Label(frame, text=TEXT["filter_no_match"], anchor="w")
+        self._empty_label.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._empty_label.grid_remove()
 
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Control-a>", self._on_select_all)
         self.tree.bind("<Double-1>", self._on_double_click)
 
-        # Row context menu: queue control and failure inspection, enabled per the pure
-        # _menu_state rule so impossible actions are greyed and inert.
+        # Row context menu: queue control, failure inspection, opening the finished file
+        # and removal, enabled per the pure _menu_state rule so impossible actions are
+        # greyed and inert.
         self._row_menu = tk.Menu(self.tree, tearoff=0)
         self._menu_indices: dict[str, int] = {}
         index = 0
-        for action in ("start_now", "move_up", "move_down"):
-            self._menu_indices[action] = index
-            self._row_menu.add_command(
-                label=TEXT[f"action_{action}"],
-                command=lambda chosen=action: self._run_menu_action(chosen))
-            index += 1
-        self._row_menu.add_separator()
-        index += 1
-        for action in ("retry", "show_error"):
-            self._menu_indices[action] = index
-            self._row_menu.add_command(
-                label=TEXT[f"action_{action}"],
-                command=lambda chosen=action: self._run_menu_action(chosen))
-            index += 1
+        for group_index, group in enumerate(MENU_GROUPS):
+            if group_index:
+                self._row_menu.add_separator()
+                index += 1
+            for action in group:
+                self._menu_indices[action] = index
+                self._row_menu.add_command(
+                    label=TEXT[f"action_{action}"],
+                    command=lambda chosen=action: self._run_menu_action(chosen))
+                index += 1
         self.tree.bind("<Button-3>", self._on_right_click)
+        # <Delete> removes the current selection through the same confirm dialog as the
+        # context menu; the tree owns the key while it has focus.
+        self.tree.bind("<Delete>", self._on_delete_key)
 
     def _build_details(self) -> None:
         frame = ttk.LabelFrame(self.root, text=TEXT["details_title"], padding=(10, 6))
@@ -732,10 +826,26 @@ class MainWindow:
         self._update_details()
 
     def _reconcile_rows(self) -> None:
-        """Show exactly the rows that match the active category, in controller order."""
+        """Show the rows matching BOTH the category and the text filter.
+
+        Order: with no sort column this is exactly the controller order (unchanged behaviour);
+        with one, ``presenters.sort_key`` plus a stable ``(name, id)`` tiebreaker makes the
+        ordering total, so it never flickers between the 1-second refresh ticks even when the
+        controller reorders.  The current selection is captured before the moves and re-applied
+        afterwards for rows still visible.
+        """
+        needle = self._filter_text.get()
         visible = [view for view in self._views.values()
-                   if self._matches_category(view.state)]
+                   if self._matches_category(view.state) and presenters.matches_filter(view, needle)]
+        if self._sort_column:
+            column = self._sort_column
+            live = self._live
+            visible.sort(
+                key=lambda view: (presenters.sort_key(column, view, live.get(view.id)),
+                                  presenters.name_label(view.path, view.name).lower(), view.id),
+                reverse=self._sort_desc)
         visible_ids = {view.id for view in visible}
+        selection = tuple(self.tree.selection())
         for view in visible:
             values = self._row_values(view)
             if self.tree.exists(view.id):
@@ -749,11 +859,24 @@ class MainWindow:
         if tuple(self.tree.get_children()) != desired:
             for index, iid in enumerate(desired):
                 self.tree.move(iid, "", index)
+        # Restore the selection (only rows that survived the filter/sort), so a sort or a typed
+        # filter never silently drops the highlighted row or the details pane.
+        if selection:
+            kept = tuple(iid for iid in desired if iid in selection)
+            self.tree.selection_set(kept)
+        self._update_empty_state(visible)
         # A filtered-out row is still a live download: only a row that left the controller
         # snapshot entirely may drop its progress sample.
         for iid in list(self._live):
             if iid not in self._views:
                 self._live.pop(iid, None)
+
+    def _update_empty_state(self, visible: list[DownloadView]) -> None:
+        """Show the no-match line only when an active filter leaves the table empty."""
+        if not visible and self._filter_text.get().strip():
+            self._empty_label.grid()
+        else:
+            self._empty_label.grid_remove()
 
     def _update_category_counts(self, views: list[DownloadView]) -> None:
         for key, text_key in CATEGORY_TEXT_KEYS.items():
@@ -775,6 +898,42 @@ class MainWindow:
         self._reconcile_rows()
         self._update_buttons()
         self._update_details()
+
+    # -- click-to-sort + filter --------------------------------------------
+
+    def _on_sort(self, column: str) -> None:
+        """Heading click: same column toggles direction, a new column sorts ascending."""
+        if self._closed:
+            return
+        if self._sort_column == column:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_column = column
+            self._sort_desc = False
+        self._render_headings()
+        self._reconcile_rows()
+
+    def _render_headings(self) -> None:
+        """Re-render every heading so exactly one carries the sort arrow (base text preserved)."""
+        for name, heading_key, _width, _stretch in COLUMNS:
+            text = TEXT[heading_key]
+            if self._sort_column == name:
+                text += " ▲" if not self._sort_desc else " ▼"
+            self.tree.heading(name, text=text, anchor="w")
+
+    def _on_filter_change(self, _event: object = None) -> None:
+        """Typing re-filters the in-memory snapshot only (never re-reads the controller)."""
+        if self._closed:
+            return
+        self._reconcile_rows()
+
+    def _on_filter_clear(self) -> None:
+        """Clear button: empty the filter and reconcile back to the full category view."""
+        if self._closed:
+            return
+        self._filter_text.set("")
+        self._reconcile_rows()
+        self.filter_entry.focus_set()
 
     def _update_row(self, download_id: str) -> None:
         view = self._views.get(download_id)
@@ -1332,10 +1491,17 @@ class MainWindow:
 
     def _configure_menu(self) -> None:
         view = self._views.get(self._menu_row) if self._menu_row else None
+        completed = sum(1 for v in self._views.values() if v.state == "complete")
         for action, item_index in self._menu_indices.items():
             enabled = _menu_state(action, view)
-            self._row_menu.entryconfigure(item_index,
-                                          state="normal" if enabled else "disabled")
+            if action == "clear_completed":
+                # The count lives in the label: it reports the whole list, not the row.
+                self._row_menu.entryconfigure(
+                    item_index, label=TEXT["clear_completed_count"].format(count=completed),
+                    state="normal" if enabled else "disabled")
+            else:
+                self._row_menu.entryconfigure(item_index,
+                                              state="normal" if enabled else "disabled")
 
     def _run_menu_action(self, action: str) -> None:
         download_id = self._menu_row
@@ -1355,6 +1521,15 @@ class MainWindow:
                 self.controller.retry(download_id)
             elif action == "show_error":
                 self._show_row_error(download_id)
+                return
+            elif action == "open_file":
+                self._open_file_for(view)
+                return
+            elif action == "remove":
+                self._confirm_remove([download_id])
+                return
+            elif action == "clear_completed":
+                self._clear_completed()
                 return
         except Exception as exc:  # surfaced like the toolbar batch path, never raises to Tk
             self._show_message(TEXT["batch_rejected"].format(
@@ -1384,14 +1559,58 @@ class MainWindow:
                                  "toolbar_resume")
 
     def _on_remove(self) -> None:
-        selected = self._selected_ids()
-        if len(selected) > 1:
-            if not messagebox.askyesno(
-                    TEXT["error_title"],
-                    TEXT["remove_batch_confirm"].format(count=len(selected)),
-                    parent=self.root):
-                return
-        self._apply_to_selection("remove", None, "toolbar_remove")
+        """Toolbar Remove (and the <Delete> key): always confirm through the dialog."""
+        self._confirm_remove(self._selected_ids())
+
+    def _on_delete_key(self, _event: object = None) -> str:
+        self._on_remove()
+        return "break"
+
+    def _confirm_remove(self, download_ids: list[str]) -> None:
+        """Ask once for the whole selection, then remove each row with that choice.
+
+        ``wait_window`` runs on the Tk thread here, exactly like every other dialog in
+        this window; the file-deletion decision travels to the controller as a flag and
+        the controller alone derives the paths (from the record, never from the view).
+        """
+        targets = summarise_targets(self._views.get(download_id)
+                                    for download_id in download_ids)
+        if not targets:
+            return
+        dialog = RemoveDialog(self.root, targets)
+        self.root.wait_window(dialog.window)
+        if self._closed or dialog.result is None:
+            return  # cancel: not one controller call happens
+        delete_files = bool(dialog.result.get("delete_files"))
+        for target in targets:
+            try:
+                self.controller.remove(target.download_id, delete_files)
+            except Exception as exc:  # one rejection never aborts the rest
+                self._show_message(TEXT["batch_rejected"].format(
+                    action=TEXT["toolbar_remove"], message=exc))
+        self._sync_rows()
+
+    def _clear_completed(self) -> None:
+        """Remove every completed download from the list, leaving its files on disk."""
+        for download_id, view in list(self._views.items()):
+            if view.state != "complete":
+                continue
+            try:
+                self.controller.remove(download_id, False)
+            except Exception as exc:
+                self._show_message(TEXT["batch_rejected"].format(
+                    action=TEXT["action_clear_completed"], message=exc))
+        self._sync_rows()
+
+    def _open_file_for(self, view: DownloadView) -> None:
+        """Hand the finished file to the shell (same off-list idiom as the folder open)."""
+        path = str(view.path or "")
+        try:
+            os.startfile(path)  # type: ignore[attr-defined]
+        except OSError:
+            messagebox.showerror(TEXT["error_title"],
+                                 TEXT["open_file_failed"].format(path=path),
+                                 parent=self.root)
 
     def _apply_to_selection(self, command: str, states: tuple[str, ...] | None,
                             action_key: str) -> None:
@@ -1517,10 +1736,26 @@ class MainWindow:
                         first_error = exc
         return first_error
 
+    def _save_geometry(self) -> None:
+        """Persist the current window geometry on shutdown; never let a write block closing.
+
+        Only the string shape is validated here (via :func:`_normalize_geometry`); the on-screen
+        test runs on the next launch in :meth:`_apply_geometry`, because this run's screen layout
+        is exactly what we want to remember.  A ``replace`` copy is saved, never the live object.
+        """
+        try:
+            geometry = _normalize_geometry(self.root.winfo_geometry())
+            if not geometry:
+                return
+            save_settings(replace(self.settings, window_geometry=geometry))
+        except Exception:  # noqa: BLE001 - a settings write failure must never block shutdown
+            pass
+
     def close(self) -> None:
         """Stop the pump, close the controller (bounded join) and destroy the window."""
         if self._closed:
             return
+        self._save_geometry()  # remember size/position while the root is still alive
         self._closed = True
         self._update_cancel.set()  # stop a background auto-update download with the window
         first_error: Exception | None = None
