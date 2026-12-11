@@ -1900,6 +1900,11 @@ class MainWindowTests(ServerTestCase):
         below).  A withdrawn root never honours a geometry request, so winfo_geometry()
         still reads "55x19+0+0" after root.geometry("1100x700+10+10") - measured on this
         Tk build - and could not carry the assertion.
+
+        The below-minimum fallback now carries an explicit non-negative position (centred on
+        the primary screen), not just a size, so the window can never land off-screen: this
+        asserts the size minimums AND that the fallback is a ``WIDTHxHEIGHT+LEFT+TOP`` with a
+        reachable (>=0) top-left.
         """
         applied = []
         with patch.object(self.root, "geometry", applied.append):
@@ -1912,10 +1917,48 @@ class MainWindowTests(ServerTestCase):
         self.assertEqual(len(applied), 2, "the below-minimum case did not apply a fallback")
         fallback = applied[1]
         self.assertNotEqual(fallback, "400x300", "a below-minimum stored size was applied")
-        match = re.fullmatch(r"(\d{1,4})x(\d{1,4})", fallback)
+        match = re.fullmatch(r"(\d{1,4})x(\d{1,4})\+(\d+)\+(\d+)", fallback)
         self.assertIsNotNone(match, f"unexpected fallback geometry: {fallback!r}")
         self.assertGreaterEqual(int(match.group(1)), MIN_WIDTH, fallback)
         self.assertGreaterEqual(int(match.group(2)), MIN_HEIGHT, fallback)
+        self.assertGreaterEqual(int(match.group(3)), 0, fallback)
+        self.assertGreaterEqual(int(match.group(4)), 0, fallback)
+
+    # -- _save_geometry: only persist a window the user would want back ----------
+
+    def test_save_geometry_skipped_when_window_iconic(self):
+        """A minimised window reports 1x1+0+0, so nothing may be written from that state.
+
+        This is the shipped-release bug: shutdown reached from ``close_to_tray`` (or the
+        auto-update restart) iconified the root first, and the old save path wrote whatever
+        ``winfo_geometry`` returned. With ``root.state()`` stubbed to "iconic", the recorded
+        ``save_settings`` calls must stay empty even though a good-looking size is reported.
+        """
+        with patch.object(self.window.root, "state", return_value="iconic"), \
+                patch.object(self.window.root, "winfo_geometry",
+                             return_value="1100x700+10+10"):
+            self.window._save_geometry()
+        self.assertEqual(self.save_settings_calls, [],
+                         "geometry was saved while the window was iconified")
+
+    def test_save_geometry_writes_when_window_normal(self):
+        """A normal window at a usable size is remembered verbatim."""
+        with patch.object(self.window.root, "state", return_value="normal"), \
+                patch.object(self.window.root, "winfo_geometry",
+                             return_value="1100x700+10+10"):
+            self.window._save_geometry()
+        self.assertEqual(len(self.save_settings_calls), 1,
+                         "a usable normal geometry was not saved")
+        self.assertEqual(self.save_settings_calls[-1].window_geometry, "1100x700+10+10")
+
+    def test_save_geometry_refuses_degenerate_size_even_when_normal(self):
+        """A below-minimum size (the poisoned 1x1+0+0) is refused even in the normal state."""
+        with patch.object(self.window.root, "state", return_value="normal"), \
+                patch.object(self.window.root, "winfo_geometry",
+                             return_value="1x1+0+0"):
+            self.window._save_geometry()
+        self.assertEqual(self.save_settings_calls, [],
+                         "a degenerate 1x1 geometry was persisted from the normal state")
 
 
 class QueueBusyTests(unittest.TestCase):

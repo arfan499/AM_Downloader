@@ -2,6 +2,25 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.3 - 2026-12-11
+
+### Fixed
+- **The window can no longer be lost.** Starting AM Downloader while it is already running
+  (Start Menu, desktop shortcut, the login entry firing again) no longer starts a second process
+  whose window you cannot find: the second launch now restores and foregrounds the running window
+  and exits. If the running instance's window cannot be raised within a few seconds, the launch
+  falls back to a normal start rather than exiting silently, so a launch always produces a
+  visible window.
+- **A minimised start maps the window before minimising it.** The login entry starts with
+  `--minimized`, and the old code minimised a window that had never been mapped. The window is
+  now mapped first, establishing its normal size and taskbar button, and only then minimised.
+- **A degenerate geometry is no longer saved.** Closing or restarting from a minimised window
+  used to persist `1x1+0+0`, because that is what a minimised Tk window reports as its geometry.
+  Geometry is now saved only from a normal, restored window whose size meets the minimums.
+- **The fallback launch position is explicit.** When no usable stored geometry exists, the window
+  now opens centred on the primary screen at a reachable position instead of letting the window
+  manager choose one.
+
 ## 0.6.2 - 2026-12-10
 
 ### Added

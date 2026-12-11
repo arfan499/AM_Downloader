@@ -86,7 +86,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def run_gui(smoke: bool = False, minimized: bool = False) -> int:
     """Build the controller and window, then run (or smoke-test) the main loop."""
+    import os
+    import time
+
     enable_dpi_awareness()
+
+    # Single-instance guard: launching a second copy (Start Menu / desktop shortcut / a repeat
+    # login entry) used to start another process whose window could be invisible, leaving the user
+    # with "it's running but I can't see it". When another instance already holds the mutex, bring
+    # its window forward instead of starting a second one. --smoke (the release gate) and
+    # AMDL_ALLOW_MULTI=1 (the test suite's independent windows) always start normally.
+    if not smoke and os.environ.get("AMDL_ALLOW_MULTI") != "1":
+        from amdownloader.app import single_instance
+
+        if not single_instance.acquire():
+            # Another instance holds the mutex: bring its window forward instead of starting a
+            # second one. Retry a bounded number of times (the other process may still be
+            # constructing its window - login entry plus a Start Menu click a second apart, or a
+            # slow machine); stop as soon as a window is surfaced.
+            surfaced = False
+            for _attempt in range(10):
+                if single_instance.activate_existing():
+                    surfaced = True
+                    break
+                time.sleep(0.3)
+            if surfaced:
+                return 0
+            # Failed to surface anything after the full window: FAIL OPEN and fall through to a
+            # normal, visible start. Returning here would reproduce the owner's exact complaint -
+            # a launch that exits silently and leaves nothing on screen.
 
     import tkinter as tk
 
@@ -109,7 +137,13 @@ def run_gui(smoke: bool = False, minimized: bool = False) -> int:
             window.close()
             return 0
         if minimized:
-            # Started at login: keep out of the way, stay reachable from the taskbar.
+            # Started at login: keep out of the way, stay reachable from the taskbar. The old code
+            # called root.iconify() on a window that had never been mapped (harness on this machine:
+            # ismapped=0/viewable=0, geometry reads 1x1+0+0 at that point). Map it first so the
+            # normal window geometry is established and a real taskbar button exists before
+            # minimising, giving the user a definite route back to a normally-sized window.
+            root.update_idletasks()
+            root.update()
             root.iconify()
         root.mainloop()
     finally:

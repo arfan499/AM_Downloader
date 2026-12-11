@@ -464,6 +464,8 @@ class MainWindow:
                     pass
         width = self.theme.px(BASE_WIDTH)
         height = self.theme.px(BASE_HEIGHT)
+        screen_width = 0
+        screen_height = 0
         try:
             screen_width = self.root.winfo_screenwidth()
             screen_height = self.root.winfo_screenheight()
@@ -471,7 +473,16 @@ class MainWindow:
             height = min(height, max(MIN_HEIGHT, screen_height - self.theme.px(120)))
         except tk.TclError:  # pragma: no cover - headless Tk
             pass
-        self.root.geometry(f"{max(MIN_WIDTH, width)}x{max(MIN_HEIGHT, height)}")
+        width = max(MIN_WIDTH, width)
+        height = max(MIN_HEIGHT, height)
+        # Give the fallback an explicit on-screen position, centred on the primary screen and never
+        # negative. A size-only request lets the window manager pick where the window lands, which
+        # is exactly how a fallback launch could end up unreachable; a fixed reachable spot removes
+        # that. The stored-geometry path above is unchanged (it already validates shape, minimums
+        # and on-screen reachability).
+        left = max(0, (screen_width - width) // 2) if screen_width > 0 else 0
+        top = max(0, (screen_height - height) // 2) if screen_height > 0 else 0
+        self.root.geometry(f"{width}x{height}+{left}+{top}")
 
     def _geometry_on_screen(self, match: "re.Match") -> bool:
         """True when the geometry's position is still reachable on the reported screen.
@@ -1737,15 +1748,29 @@ class MainWindow:
         return first_error
 
     def _save_geometry(self) -> None:
-        """Persist the current window geometry on shutdown; never let a write block closing.
+        """Persist a usable window geometry on shutdown; never let a write block closing.
 
-        Only the string shape is validated here (via :func:`_normalize_geometry`); the on-screen
-        test runs on the next launch in :meth:`_apply_geometry`, because this run's screen layout
-        is exactly what we want to remember.  A ``replace`` copy is saved, never the live object.
+        A Tk root reports ``1x1+0+0`` from :meth:`~tkinter.Misc.winfo_geometry` while it is
+        iconified or withdrawn (measured on this build), so the pre-existing code happily saved a
+        degenerate ``1x1+0+0`` whenever shutdown ran from a minimised state - the normal case, since
+        ``_on_close_request`` iconifies under ``close_to_tray`` and the auto-update restart calls
+        ``close()`` from there.  Only a ``normal`` window whose size still meets the minimums is
+        worth remembering.  The on-screen position test stays in :meth:`_apply_geometry` on the next
+        launch, because this run's screen layout is exactly what we want to recall.  A ``replace``
+        copy is saved, never the live object.
         """
         try:
+            if self.root.state() != "normal":
+                # iconic / withdrawn / zoomed: winfo_geometry is not a size the user would want.
+                return
             geometry = _normalize_geometry(self.root.winfo_geometry())
             if not geometry:
+                return
+            match = _GEOMETRY_APPLY.match(geometry)
+            if match is None:
+                return
+            if int(match.group(1)) < MIN_WIDTH or int(match.group(2)) < MIN_HEIGHT:
+                # Refuse a below-minimum (e.g. a ``1x1`` slipped past a normal-state read) value.
                 return
             save_settings(replace(self.settings, window_geometry=geometry))
         except Exception:  # noqa: BLE001 - a settings write failure must never block shutdown

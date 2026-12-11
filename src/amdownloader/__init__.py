@@ -9,6 +9,6 @@ from __future__ import annotations
 
 __all__ = ["__version__", "APP_NAME", "PART_SUFFIX"]
 
-__version__ = "0.6.2"
+__version__ = "0.6.3"
 APP_NAME = "AM Downloader"
 PART_SUFFIX = ".amdl-part"
