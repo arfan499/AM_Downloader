@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -97,6 +103,107 @@ class SwapScriptTests(unittest.TestCase):
         # The relaunch must live in the catch branch too: the user is never left without an app.
         self.assertIn("Start-Process -FilePath $target", catch_block)
         self.assertIn("restarted the previous version", catch_block)
+
+    # V3 regression (portable self-updater): ``$old`` is the only rollback copy, and the old
+    # order deleted it *before* the freshly installed exe had ever been launched. A download
+    # that cannot start (truncated, wrong architecture, missing DLL in the onefile extract)
+    # therefore left a bricked portable install with nothing to roll back to. The portable
+    # branch must prove the new build is running before removing ``$old``. The text-level test
+    # below pins the order; the one after it proves the rollback by really running the script.
+
+    def test_portable_swap_keeps_old_until_new_build_is_running(self) -> None:
+        """Portable branch: launch, verify, only then delete the rollback copy."""
+        script = swap_script(True, Path("C:/t/new.exe"), Path("C:/t/app.exe"))
+        lines = script.splitlines()
+
+        def first_line_with(needle: str) -> int:
+            for index, line in enumerate(lines):
+                if needle in line:
+                    return index
+            self.fail(f"the portable script has no line containing {needle!r}")
+
+        launched_false = first_line_with("$launched = $false")
+        try_at = first_line_with("try {")
+        launched_true = first_line_with("$launched = $true")
+        start = first_line_with("Start-Process -FilePath $target -PassThru")
+        verify = first_line_with("Get-Process -Id $new.Id")
+        remove = first_line_with("Remove-Item -LiteralPath $old")
+        tail = first_line_with("if (-not $launched) { Start-Process -FilePath $target }")
+
+        self.assertLess(launched_false, try_at,
+                        "$launched must be initialised to $false before the try block")
+        self.assertLess(start, verify,
+                        "the new exe must be started, with its PID captured, before it is checked")
+        self.assertLess(verify, remove,
+                        "$old must survive until the new build has been seen running")
+        self.assertLess(remove, launched_true,
+                        "$launched may only be set once the rollback copy has been cleaned up")
+        self.assertLess(launched_true, tail,
+                        "the conditional tail launch must follow the portable branch")
+        # The old unconditional tail launch must be gone, or the portable path starts the app twice.
+        self.assertNotIn("\n    Start-Process -FilePath $target\n", script)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell"),
+                         "runs the generated swap helper in real Windows PowerShell")
+    def test_portable_swap_restores_old_exe_when_new_build_cannot_start(self) -> None:
+        """End to end: an unstartable new build is rolled back, and the helper exits 1.
+
+        Everything happens inside one temp folder - a real ``app.exe``, a garbage ``new.exe``,
+        the generated ``.ps1`` and its log - so nothing here can touch the installed app or the
+        user's real ``%LOCALAPPDATA%\\AMDownloader\\update.log``.
+        """
+        directory = Path(tempfile.mkdtemp(prefix="amdl-swap-test-"))
+        try:
+            # The "current build" is a byte copy of where.exe: tiny, real, startable, and the
+            # catch relaunches it - where.exe with no arguments exits on its own immediately.
+            stock = Path(os.environ["SystemRoot"]) / "System32" / "where.exe"
+            target = directory / "app.exe"
+            shutil.copyfile(stock, target)
+            good_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+
+            # The "downloaded new build" is not a PE image, so Start-Process raises a Win32 error.
+            downloaded = directory / "new.exe"
+            downloaded.write_bytes(b"this is not an executable image\r\n")
+
+            script = swap_script(True, downloaded, target)
+            # The helper waits for the PID that launched it - here the unittest process, which
+            # stays alive for the whole test - so that loop would burn its full 60 s budget.
+            # Pin $parent to a PID that cannot exist so it breaks on the first pass.
+            script = re.sub(r"(?m)^\s*\$parent = \d+\s*$",
+                            lambda match: "    $parent = 2147483647", script)
+            # Redirect the transcript into the temp folder so the test's FAILED line never lands
+            # in the real update.log a user would read.
+            log = directory / "update.log"
+            script = re.sub(r"(?m)^\$log = Join-Path \$env:LOCALAPPDATA .*$",
+                            lambda match: "$log = '" + os.fspath(log) + "'", script)
+            self.assertIn("$parent = 2147483647", script)
+            self.assertIn("$log = '" + os.fspath(log) + "'", script)
+            self.assertNotIn("Join-Path $env:LOCALAPPDATA", script)
+
+            helper = directory / "apply-update.ps1"
+            helper.write_text(script, encoding="utf-8")
+            completed = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", os.fspath(helper)],
+                capture_output=True, text=True, timeout=180)
+
+            log_text = log.read_text(encoding="utf-8-sig") if log.exists() else ""
+            self.assertIn("FAILED", log_text,
+                          f"the swap must transcript a FAILED line, log was:\n{log_text}")
+            self.assertEqual(1, completed.returncode,
+                             f"the helper must exit 1; stdout={completed.stdout!r} "
+                             f"stderr={completed.stderr!r}\nlog:\n{log_text}")
+            self.assertTrue(target.exists(), "the user must still have an app.exe")
+            self.assertEqual(
+                good_digest, hashlib.sha256(target.read_bytes()).hexdigest(),
+                f"app.exe must be the good build, not the unstartable download\nlog:\n{log_text}")
+            # The rollback copy was moved back into place rather than left beside it.
+            self.assertFalse((directory / "app.exe.old").exists(),
+                             f"$old must be restored, not stranded\nlog:\n{log_text}")
+        finally:
+            # The catch relaunches the restored where.exe; let its image lock clear before removal.
+            time.sleep(0.5)
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 class PendingUpdateMarkerTests(unittest.TestCase):

@@ -36,10 +36,14 @@ These links always point at the newest release, so they are stable; no version n
 
 ## Status
 
-0.x. It works and it is tested, but the interface and the state format can still change.
+AM Downloader is feature-complete and frozen at 0.6.6 for its stated purpose. It is tested, so
+the state format and the interface are stable. Known limits and verification debt are listed in
+[`docs/status.md`](docs/status.md).
 
-- 190 unit and integration tests pass: `python -m unittest discover -s tests -t . -v`
-- A 64 MiB download over 4 connections completed byte-identical (SHA-256 match) in 0.44 s against the local test server.
+- 769 tests in `tests/` (2 skipped by design) and 151 GUI tests in `tests/gui/` pass:
+  `python -m unittest discover -s tests -t .` and `python -m unittest discover -s tests\gui -t .`
+- A 64 MiB download over 4 connections completed byte-identical (SHA-256 match) against the local
+  test server.
 - The Windows build is unsigned. There is no torrent support and no macOS or Linux build.
 
 ## Install and run

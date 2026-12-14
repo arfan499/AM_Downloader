@@ -2,6 +2,25 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.6 - 2026-12-14
+
+### Fixed
+- **A failed portable auto-update can no longer leave you without a working exe.** The portable
+  updater moved the running exe aside, put the download in place, deleted the old copy, and only
+  then started the new build - so a download that could not launch (truncated file, wrong
+  architecture, a bad onefile extract) left nothing to roll back to, and the "restore" step
+  relaunched the broken file. The order is now: swap, start the new build, confirm it is still
+  alive 1.5 s later, and only then delete the previous exe. If it cannot start, the previous build
+  is put back and relaunched, and the update log records the failure. The installed layout already
+  swapped through `install.ps1` and was not affected.
+- Covered by two tests, one of which runs the generated PowerShell helper for real against an
+  unstartable download and checks that the original exe is restored byte for byte.
+
+### Tests
+- `tests/unit/test_update.py`: `test_portable_swap_keeps_old_until_new_build_is_running` (ordering),
+  `test_portable_swap_restores_old_exe_when_new_build_cannot_start` (real PowerShell, SHA-256
+  compared). Full suite 769.
+
 ## 0.6.5 - 2026-12-14
 
 ### Fixed

@@ -932,6 +932,14 @@ def swap_script(portable: bool, downloaded: Path, target_exe: Path) -> str:
     build (the ``.old`` file it moved aside, or relies on install.ps1's own rollback for
     the installed layout), restarts it so the user is never left without an app, and exits
     non-zero; the next start reads the log's FAILED line through the pending marker.
+
+    For the portable layout the order is deliberate: move the running exe to ``.old``, move
+    the download into place, start it, and only delete ``.old`` once the new build has been
+    seen still alive 1.5 s later. A PyInstaller onefile process stays running while it
+    unpacks, so that check cannot race the extraction. An unstartable download (truncated,
+    wrong architecture, missing DLL) therefore throws before the rollback copy is gone, and
+    the catch restores a working exe. ``$launched`` stops the shared tail from starting the
+    app a second time on that path.
     """
     if portable:
         action = (
@@ -939,7 +947,15 @@ def swap_script(portable: bool, downloaded: Path, target_exe: Path) -> str:
             "    Write-UpdateLog 'moved the current exe aside'\n"
             f"    Move-Item -LiteralPath '{downloaded}' -Destination $target -Force\n"
             "    Write-UpdateLog 'installed the new exe'\n"
+            "    $new = Start-Process -FilePath $target -PassThru\n"
+            "    Start-Sleep -Milliseconds 1500\n"
+            "    if (-not (Get-Process -Id $new.Id -ErrorAction SilentlyContinue)) {\n"
+            "        throw 'the new build exited immediately'\n"
+            "    }\n"
+            "    Write-UpdateLog 'the new build is running'\n"
             "    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue\n"
+            "    Write-UpdateLog 'removed the previous exe'\n"
+            "    $launched = $true\n"
         )
     else:
         action = (
@@ -962,6 +978,7 @@ def swap_script(portable: bool, downloaded: Path, target_exe: Path) -> str:
         "}\n"
         f"$target = '{target_exe}'\n"
         f"$old = '{target_exe}.old'\n"
+        "$launched = $false\n"
         "try {\n"
         "    Write-UpdateLog 'update swap started'\n"
         f"    $parent = {os.getpid()}\n"
@@ -972,7 +989,7 @@ def swap_script(portable: bool, downloaded: Path, target_exe: Path) -> str:
         "    Start-Sleep -Milliseconds 300\n"
         + action +
         "    Write-UpdateLog 'update swap complete, restarting the app'\n"
-        "    Start-Process -FilePath $target\n"
+        "    if (-not $launched) { Start-Process -FilePath $target }\n"
         "} catch {\n"
         "    Write-UpdateLog ('FAILED ' + $_.Exception.Message)\n"
         "    if (Test-Path -LiteralPath $old) {\n"
