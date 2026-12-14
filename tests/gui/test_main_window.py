@@ -108,9 +108,57 @@ class _FakeRows:
                 raise failure
         return command
 
+class _FakeTray:
+    """Stand-in for TrayIcon in the GUI suite: never touches Win32, records interactions.
+
+    ``show_balloon`` defaults to reporting False (``balloon_host`` False) so the existing
+    notification tests keep exercising the transient fallback path verbatim; a single test flips
+    the flag to assert the persistent-icon routing instead.
+    """
+
+    def __init__(self, tip="AM Downloader", icon_path=None,
+                 menu_show="Show AM Downloader", menu_quit="Quit"):
+        self.tip = tip
+        self.icon_path = icon_path
+        self.menu_show = menu_show
+        self.menu_quit = menu_quit
+        self._alive = False
+        self._events: list[str] = []
+        self.balloons: list[tuple[str, str]] = []
+        self.stop_count = 0
+        #: True => the fake claims it owns the balloon (no fallback); False => fallback used.
+        self.balloon_host = False
+
+    def start(self):
+        self._alive = True
+        return True
+
+    @property
+    def alive(self):
+        return self._alive
+
+    def show_balloon(self, title, text, timeout_ms=8000):
+        self.balloons.append((title, text))
+        return self.balloon_host and self._alive
+
+    def drain_events(self):
+        out = list(self._events)
+        self._events.clear()
+        return out
+
+    def stop(self):
+        self.stop_count += 1
+        self._alive = False
+
+
 class MainWindowTests(ServerTestCase):
     def setUp(self):
         super().setUp()
+        # No GUI test may create a real notification-area icon. Replace the class the window
+        # instantiates with a recording fake before the window is built below.
+        tray_patch = patch("amdownloader.ui.main_window.TrayIcon", _FakeTray)
+        tray_patch.start()
+        self.addCleanup(tray_patch.stop)
         # Completion notifications must never beep, thread-spawn, or run a power action in this
         # suite. The real download tests below reach the Finished path for real, so silence the
         # three module hooks every notification touches; individual tests assert on these mocks.
@@ -815,6 +863,64 @@ class MainWindowTests(ServerTestCase):
         self.window.handle_event(Failed(download_id="x", message="boom"))
         self.assertEqual(self.beep.call_count, 1)
         self.assertEqual(self.balloon.call_count, 1)
+
+    # -- notification-area tray icon (0.7.0) -----------------------------------
+
+    def test_x_hides_to_tray_when_close_to_tray_and_tray_live(self):
+        """With close_to_tray and a live tray, X withdraws the window and does NOT quit."""
+        self.window.settings.close_to_tray = True
+        self.assertTrue(self.window.tray_active)
+        with patch.object(self.window, "close") as close_mock:
+            self.window._on_close_request()
+            self.assertEqual(self.root.state(), "withdrawn",
+                             "X did not hide the window to the tray")
+        close_mock.assert_not_called()
+
+    def test_restore_event_from_tray_deiconifies_to_normal(self):
+        """A queued "restore" makes a withdrawn window visible and normal again."""
+        self.root.withdraw()
+        self.assertEqual(self.root.state(), "withdrawn")
+        self.window._tray._events.append("restore")
+        self.window._poll_tray()
+        self.root.update()
+        self.assertEqual(self.root.state(), "normal",
+                         "a tray restore did not bring the window back to normal")
+
+    def test_quit_event_from_tray_closes_the_window(self):
+        """A queued "quit" routes to close(); the poll does not reschedule after it."""
+        self.window._tray._events.append("quit")
+        with patch.object(self.window, "close") as close_mock:
+            self.window._poll_tray()
+        close_mock.assert_called_once_with()
+        self.assertIsNone(self.window._tray_poll_id)
+
+    def test_finished_balloon_routes_through_tray_not_fallback(self):
+        """While the tray owns the balloon, the transient fallback must not run."""
+        self.window.settings.notify_on_finish = True
+        self.window._tray.balloon_host = True
+        self.balloon.reset_mock()
+        event = Finished(download_id="x", path=str(self.tmp / "file.bin"), size=2048,
+                         sha256="0" * 64, elapsed=1.5)
+        self.window.handle_event(event)
+        self.assertEqual(len(self.window._tray.balloons), 1,
+                         "the tray balloon was not used")
+        self.assertEqual(self.balloon.call_count, 0,
+                         "the fallback balloon ran while the tray was live")
+
+    def test_close_stops_the_tray_exactly_once(self):
+        """Real shutdown tears the tray down once, before the root is destroyed."""
+        self.window.close()
+        self.assertEqual(self.window._tray.stop_count, 1,
+                         "tray.stop() was not called exactly once during close()")
+
+    def test_tray_poll_survives_a_dead_tray(self):
+        """A tray that raises while draining must never break the Tk tick."""
+        def boom():
+            raise RuntimeError("tray gone")
+        self.window._tray.drain_events = boom
+        self.window._poll_tray()
+        # still rescheduled (the body is wrapped), so the UI tick is not killed
+        self.assertIsNotNone(self.window._tray_poll_id)
 
     def test_queue_finish_quit_fires_exactly_once_across_idle_ticks(self):
         self.window.settings.on_queue_finish = "quit"

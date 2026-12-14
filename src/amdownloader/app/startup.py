@@ -16,8 +16,9 @@ VALUE_NAME = "AMDownloader"
 def launch_command() -> str:
     """Return the command Windows should run at login for *this* installation.
 
-    ``--minimized`` keeps the window out of the way at login; the app still starts and can
-    be opened from the taskbar.
+    ``--minimized`` starts the app hidden in the notification area (falling back to a
+    taskbar minimise when no tray icon could be created); the app still runs and is reopened
+    by clicking the tray icon.
     """
     executable = Path(sys.executable)
     if getattr(sys, "frozen", False):

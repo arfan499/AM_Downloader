@@ -41,6 +41,7 @@ from amdownloader.ui.settings_dialog import SettingsDialog
 from amdownloader.ui.update_dialog import UpdateDialog, headline_for
 from amdownloader.ui.strings import TEXT
 from amdownloader.ui.theme import apply_theme, resolve_mode, tag_colors
+from amdownloader.ui.tray import TrayIcon
 from amdownloader.util.hashutil import sha256_file
 from amdownloader.util.urlutil import is_http_url
 
@@ -186,7 +187,7 @@ def _sha256_copy_worker(path: str, results: "queue.SimpleQueue[tuple[str, str]]"
     results.put(("ok", digest))
 
 
-# -- completion notification: sound + tray balloon (Windows, best-effort, never raises) -----
+# -- completion notification: sound + balloon (Windows, best-effort, never raises) -----------
 
 def _beep_finish() -> None:
     """Play the Windows "information" sound. Guarded by platform and try/except so a windowed
@@ -199,9 +200,12 @@ def _beep_finish() -> None:
         pass
 
 
-# ``close_to_tray`` is only a taskbar minimise (root.iconify()); there is no persistent system-tray
-# notify icon to hang a balloon on. So a transient, hidden message-only window (HWND_MESSAGE) owns
-# the balloon for its display window and is torn down on the worker thread that created it.
+# When :class:`~amdownloader.ui.tray.TrayIcon` is available it owns a persistent notify icon, and
+# completion balloons are posted to that icon via ``_tray.show_balloon`` (the reliable path, since a
+# message-only window with no persistent icon often fails to surface a balloon on modern Windows).
+# The transient, hidden message-only window (HWND_MESSAGE) below is the FALLBACK used only when the
+# tray could not be created (non-Windows, or ``NIM_ADD`` refused): it owns the balloon for its brief
+# display window and is torn down on the worker thread that created it.
 _NIM_ADD, _NIM_MODIFY, _NIM_DELETE = 0x0, 0x1, 0x2
 _NIF_MESSAGE, _NIF_ICON, _NIF_TIP, _NIF_INFO = 0x1, 0x2, 0x4, 0x10
 _NIIF_INFO = 0x1
@@ -382,10 +386,16 @@ class MainWindow:
     """Owns the root window's widgets and the event pump."""
 
     def __init__(self, root: tk.Tk, controller: DownloadController,
-                 settings: Settings) -> None:
+                 settings: Settings, tray=None) -> None:
         self.root = root
         self.controller = controller
         self.settings = settings
+        # A persistent notification-area icon, injected as a fake in tests and on non-Windows,
+        # so the window's tray wiring can be exercised without ever adding a real icon.
+        self._tray = tray if tray is not None else TrayIcon(
+            tip=TEXT["app_title"], menu_show=TEXT["tray_show"], menu_quit=TEXT["tray_quit"])
+        self._tray_started = False
+        self._tray_poll_id: str | None = None
         self._live: dict[str, Progress] = {}
         self._views: dict[str, DownloadView] = {}
         self._category_filter = "all"
@@ -425,6 +435,15 @@ class MainWindow:
 
         self.root.title(TEXT["app_title"])
         self.root.minsize(MIN_WIDTH, MIN_HEIGHT)
+        # Best-effort window (titlebar) icon from the source-tree asset.  A frozen build has no
+        # assets/ directory next to the module (the executable's embedded icon carries the tray
+        # instead), so a missing file or an unsupported call is simply ignored.
+        try:
+            _window_icon = Path(__file__).resolve().parents[3] / "assets" / "amdl.ico"
+            if _window_icon.is_file():
+                self.root.iconbitmap(str(_window_icon))
+        except (tk.TclError, OSError):  # pragma: no cover - cosmetic only
+            pass
         self.theme = apply_theme(root, settings.theme)
         self._apply_geometry()
 
@@ -439,6 +458,12 @@ class MainWindow:
         self._start_local_api()
         self._check_updates_on_start()
         self._report_pending_update_result()
+
+        # Start the persistent tray icon and poll it on the Tk thread.  The 120 ms tick is
+        # deliberately faster than REFRESH_MS: a tray click should feel instant.  A tray that
+        # failed to start leaves _tray_started False and the poll simply finds no events.
+        self._tray_started = self._tray.start()
+        self._tray_poll_id = self.root.after(120, self._poll_tray)
 
     # -- construction ------------------------------------------------------
 
@@ -724,24 +749,30 @@ class MainWindow:
     # -- completion notifications --------------------------------------------
 
     def _notify_finished(self, event: Finished) -> None:
-        """Sound + tray balloon for a finished download (best effort)."""
+        """Sound + balloon for a finished download (best effort).
+
+        The persistent tray icon is the reliable balloon host; the transient message-only path
+        is used only when the tray could not be created (its ``show_balloon`` returns False).
+        """
         if not getattr(self.settings, "notify_on_finish", True):
             return
         name = presenters.name_label(event.path)
         size = presenters.format_size(event.size)
         _beep_finish()
-        _show_balloon_on_thread(
-            TEXT["notify_finished_title"],
-            TEXT["notify_finished"].format(name=name, size=size))
+        title = TEXT["notify_finished_title"]
+        body = TEXT["notify_finished"].format(name=name, size=size)
+        if not self._tray.show_balloon(title, body):
+            _show_balloon_on_thread(title, body)
 
     def _notify_failed(self, event: Failed) -> None:
-        """Sound + tray balloon for a failed download (best effort)."""
+        """Sound + balloon for a failed download (best effort).  Tray first, message window next."""
         if not getattr(self.settings, "notify_on_finish", True):
             return
         _beep_finish()
-        _show_balloon_on_thread(
-            TEXT["notify_failed_title"],
-            TEXT["notify_failed"].format(message=event.message))
+        title = TEXT["notify_failed_title"]
+        body = TEXT["notify_failed"].format(message=event.message)
+        if not self._tray.show_balloon(title, body):
+            _show_balloon_on_thread(title, body)
 
     # -- queue-finish action -------------------------------------------------
 
@@ -1670,15 +1701,54 @@ class MainWindow:
         if self._closed:
             return
 
+    @property
+    def tray_active(self) -> bool:
+        """True when a persistent notify icon is live (and safe to hide the window behind)."""
+        return self._tray_started and self._tray.alive
+
+    def _poll_tray(self) -> None:
+        """Translate queued tray events ("restore" / "quit") into Tk actions. Never raises."""
+        self._tray_poll_id = None
+        if self._closed:
+            return
+        try:
+            for event in self._tray.drain_events():
+                if event == "restore":
+                    self._restore_from_tray()
+                elif event == "quit":
+                    self.close()
+                    return
+        except Exception:  # noqa: BLE001 - a dead tray must not break the UI tick
+            pass
+        if not self._closed:
+            self._tray_poll_id = self.root.after(120, self._poll_tray)
+
+    def _restore_from_tray(self) -> None:
+        """Bring a window hidden by ``close_to_tray`` back to the foreground."""
+        try:
+            self.root.deiconify()
+            if self.root.state() != "normal":
+                self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:  # pragma: no cover - a torn-down root is not worth a crash
+            pass
+
     def _on_close_request(self) -> None:
         """The window's X button.
 
         Closing the window of a download manager should not stop a 6 GB transfer, so by
-        default it minimises and downloads continue. Quit in the toolbar is the real exit.
+        default the app keeps running and downloads continue.  When a persistent tray icon is
+        live the window is hidden to the notification area; otherwise it minimises to the
+        taskbar.  Quit (toolbar, or the tray's right-click menu) is the real exit.
         """
         if self.settings.close_to_tray:
-            self._show_message(TEXT["status_minimised"])
-            self.root.iconify()
+            if self.tray_active:
+                self._show_message(TEXT["status_minimised"])
+                self.root.withdraw()
+            else:
+                self._show_message(TEXT["status_minimised_taskbar"])
+                self.root.iconify()
             return
         self.close()
 
@@ -1768,11 +1838,11 @@ class MainWindow:
         A Tk root reports ``1x1+0+0`` from :meth:`~tkinter.Misc.winfo_geometry` while it is
         iconified or withdrawn (measured on this build), so the pre-existing code happily saved a
         degenerate ``1x1+0+0`` whenever shutdown ran from a minimised state - the normal case, since
-        ``_on_close_request`` iconifies under ``close_to_tray`` and the auto-update restart calls
-        ``close()`` from there.  Only a ``normal`` window whose size still meets the minimums is
-        worth remembering.  The on-screen position test stays in :meth:`_apply_geometry` on the next
-        launch, because this run's screen layout is exactly what we want to recall.  A ``replace``
-        copy is saved, never the live object.
+        ``_on_close_request`` hides the window (withdraws to the tray, or iconifies to the taskbar)
+        under ``close_to_tray`` and the auto-update restart calls ``close()`` from there.  Only a
+        ``normal`` window whose size still meets the minimums is worth remembering.  The on-screen
+        position test stays in :meth:`_apply_geometry` on the next launch, because this run's screen
+        layout is exactly what we want to recall.  A ``replace`` copy is saved, never the live object.
         """
         try:
             if self.root.state() != "normal":
@@ -1809,6 +1879,9 @@ class MainWindow:
                     first_error = exc
 
         attempt(self.pump.stop)
+        # Remove the tray icon before the window goes away. stop() is idempotent and never
+        # raises, and it joins the tray thread so no notify icon can outlive the process.
+        attempt(self._tray.stop)
         # stop() can fail before Tcl removes its timer; retry through the root, while
         # EventPump's stopped guard makes any callback that survives inert.
         pump_callback_id = self.pump._after_id
@@ -1818,7 +1891,8 @@ class MainWindow:
         if self._api is not None:
             api, self._api = self._api, None
             attempt(api.stop)
-        for attr in ("_refresh_id", "_update_poll_id", "_clipboard_after_id", "_sha_poll_id"):
+        for attr in ("_refresh_id", "_update_poll_id", "_clipboard_after_id", "_sha_poll_id",
+                     "_tray_poll_id"):
             callback_id = getattr(self, attr)
             setattr(self, attr, None)
             if callback_id is not None:

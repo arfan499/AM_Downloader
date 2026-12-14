@@ -17,7 +17,7 @@ GUI_USAGE = (
     "AM Downloader\n"
     "\n"
     "  python -m amdownloader                 open the download manager\n"
-    "  python -m amdownloader --minimized     start minimised (used at login)\n"
+    "  python -m amdownloader --minimized     start hidden in the notification area (used at login)\n"
     "  python -m amdownloader --smoke         create the window, pump once, exit 0\n"
     "  python -m amdownloader URL -o PATH     run the command-line engine\n"
 )
@@ -137,14 +137,20 @@ def run_gui(smoke: bool = False, minimized: bool = False) -> int:
             window.close()
             return 0
         if minimized:
-            # Started at login: keep out of the way, stay reachable from the taskbar. The old code
-            # called root.iconify() on a window that had never been mapped (harness on this machine:
-            # ismapped=0/viewable=0, geometry reads 1x1+0+0 at that point). Map it first so the
-            # normal window geometry is established and a real taskbar button exists before
-            # minimising, giving the user a definite route back to a normally-sized window.
-            root.update_idletasks()
-            root.update()
-            root.iconify()
+            if window.tray_active:
+                # Started at login with a persistent tray: hide the window entirely. The icon in
+                # the notification area is the route back (left-click to reopen, right-click to
+                # Quit) - exactly what a login launch should do, and nothing sits in the taskbar.
+                root.withdraw()
+            else:
+                # No tray (non-Windows, or NIM_ADD refused): keep out of the way but stay reachable
+                # from the taskbar. The old code called root.iconify() on a window that had never
+                # been mapped (harness on this machine: ismapped=0/viewable=0, geometry reads
+                # 1x1+0+0 at that point). Map it first so a normal window geometry is established
+                # and a real taskbar button exists before minimising.
+                root.update_idletasks()
+                root.update()
+                root.iconify()
         root.mainloop()
     finally:
         controller.close(timeout=5.0)

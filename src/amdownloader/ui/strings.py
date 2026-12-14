@@ -164,9 +164,13 @@ TEXT: dict[str, str] = {    # window
     "settings_concurrent": "Simultaneous downloads:",
     "settings_auto_conns": "Choose automatically (up to the limit)",
     "settings_clipboard": "Watch the clipboard for URLs",
-    "settings_startup": "Start with Windows",
-    "settings_close_to_tray": "Closing the window keeps it running (minimise to taskbar)",
-    "status_minimised": "Still running in the taskbar. Use Quit to exit.",
+    "settings_startup": "Start with Windows (starts hidden in the notification area)",
+    "settings_close_to_tray": "Closing the window keeps it running in the notification area",
+    "status_minimised": "Still running in the notification area. Click the tray icon to reopen, "
+                        "right-click for Quit.",
+    "status_minimised_taskbar": "Still running in the taskbar. Use Quit to exit.",
+    "tray_show": "Show AM Downloader",
+    "tray_quit": "Quit",
     "settings_startup_failed": "Windows refused to register the startup entry. "
                                "The setting has been turned back off.",
     "settings_theme": "Theme:",

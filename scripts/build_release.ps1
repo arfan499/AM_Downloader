@@ -68,13 +68,13 @@ foreach ($name in @(
 
 # -- build ------------------------------------------------------------------
 Invoke-Step 'onedir app' {
-    & $python -m PyInstaller --noconfirm --windowed --onedir --name AMDownloader `
+    & $python -m PyInstaller --noconfirm --windowed --onedir --icon assets/amdl.ico --name AMDownloader `
         src\amdownloader\__main__.py
 } 
 $work.Add('dist\AMDownloader')
 
 Invoke-Step 'portable exe' {
-    & $python -m PyInstaller --noconfirm --windowed --onefile --name AMDownloader-portable `
+    & $python -m PyInstaller --noconfirm --windowed --onefile --icon assets/amdl.ico --name AMDownloader-portable `
         src\amdownloader\__main__.py
 }
 $work.Add('dist\AMDownloader-portable.exe')
