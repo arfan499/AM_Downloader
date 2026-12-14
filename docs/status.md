@@ -87,7 +87,9 @@ design, covering Windows-only paths), 157 GUI tests in `tests/gui/`, and 14 pass
 tests for the browser extension. The tray suite includes a Windows-only test
 (`RealTrayTests` in `tests/unit/test_tray.py`) that creates a real notification-area icon, so
 the tray is exercised against Win32 rather than only against a fake. A scan of both suite
-runs found zero Tk thread errors. Each release through 0.6.6 ran build, smoke, publish,
-install and a relaunch check; 0.7.0 is built but not yet published. Because of the DNS
+runs found zero Tk thread errors. Each release through 0.7.0 ran build, smoke, publish,
+install and a relaunch check; on the installed 0.7.0 the X button left the process running
+with the window hidden and the tray window alive, a tray left-click brought the window back,
+and `--minimized` started hidden in the notification area. Because of the DNS
 problem recorded under Verification debt, release asset integrity at 0.6.6 was confirmed
 through the GitHub API instead of `tools/verify_release.py`.
