@@ -36,15 +36,18 @@ These links always point at the newest release, so they are stable; no version n
 
 ## Status
 
-AM Downloader is feature-complete and frozen at 0.6.6 for its stated purpose. It is tested, so
-the state format and the interface are stable. Known limits and verification debt are listed in
-[`docs/status.md`](docs/status.md).
+AM Downloader is complete at 0.7.0 for its stated purpose. It is tested, so the state format and
+the interface are stable. 0.7.0 adds a persistent Windows notification-area icon: closing the
+window keeps the app running as a tray icon, and Start-with-Windows launches start hidden in it.
+Known limits and verification debt are listed in [`docs/status.md`](docs/status.md).
 
-- 769 tests in `tests/` (2 skipped by design) and 151 GUI tests in `tests/gui/` pass:
+- 785 tests in `tests/` (2 skipped by design) and 157 GUI tests in `tests/gui/` pass:
   `python -m unittest discover -s tests -t .` and `python -m unittest discover -s tests\gui -t .`
 - A 64 MiB download over 4 connections completed byte-identical (SHA-256 match) against the local
   test server.
-- The Windows build is unsigned. There is no torrent support and no macOS or Linux build.
+- The Windows build is unsigned. There is no torrent support and no macOS or Linux build. The
+  notification-area icon is Windows-only; elsewhere the tray is not created and the app behaves
+  as before.
 
 ## Install and run
 

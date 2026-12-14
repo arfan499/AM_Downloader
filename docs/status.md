@@ -3,10 +3,10 @@
 AM Downloader is a Windows 10/11 download manager: it splits one file across several parallel
 HTTP Range connections, writes them into a single preallocated file, and resumes interrupted
 downloads. The download engine uses only the Python standard library, the GUI is tkinter/ttk,
-and download state is SQLite. Version 0.6.6, released 2026-12-14, is complete: feature-complete
-and frozen for its stated purpose, with no roadmap. That is an owner decision to stop
-development, not a claim of zero defects. Residual risk is listed below as known limits,
-verification debt and accepted risk.
+and download state is SQLite. Version 0.7.0, released 2026-12-14, is the current release and
+the project is complete at 0.7.0: feature-complete for its stated purpose, with no roadmap.
+That is an owner decision to stop development, not a claim of zero defects. Residual risk is
+listed below as known limits, verification debt and accepted risk.
 
 ## What works
 
@@ -20,10 +20,11 @@ verification debt and accepted risk.
 - Automatic updates.
 - A CLI (`amdl`) with JSON output.
 - Multi-select GUI with sortable and filterable columns; single-instance behaviour that raises the running window.
+- A persistent Windows notification-area icon: the X hides the window to the tray, left click or double click restores it, right click offers Show/Quit, and completion balloons attach to it.
 
-## Closed in the final two releases
+## Closed in the final releases
 
-These two releases closed the project.
+These releases closed the project.
 
 0.6.5:
 
@@ -38,6 +39,13 @@ These two releases closed the project.
 - The portable self-updater no longer deletes its rollback copy before the new build has been seen running; a build that cannot start is rolled back and relaunched.
 - The installed layout was never affected by that defect: it updates through `install.ps1`, which swaps directories with its own rollback.
 
+0.7.0 - a scope change on top of the frozen 0.6.6:
+
+- A real, persistent notification-area icon (`src/amdownloader/ui/tray.py`, stdlib ctypes only, all Win32 on one daemon thread). Closing the window hides it to the tray instead of the taskbar, with the old taskbar minimise kept as fallback when the tray cannot be created.
+- Completion and failure balloons attach to the persistent icon; the transient message-only window remains only as the fallback.
+- `--minimized`, the flag the Start-with-Windows login entry passes, now starts hidden in the tray. Start with Windows itself was already implemented (HKCU Run key) and nothing was added to it.
+- `assets/amdl.ico` is embedded into the onedir and portable builds via PyInstaller `--icon`.
+
 ## Known limits
 
 These are product scope, not defects.
@@ -48,6 +56,7 @@ These are product scope, not defects.
 - Stream downloads are concatenated; there is no remuxing, so a stream needing muxing or decryption is refused instead of downloaded wrong.
 - Checksum verification is opt-in: a download added without an expected SHA-256 is never checked, and no digest is fetched from a server.
 - Deleting files from disk is permanent: no recycle bin, no undo.
+- The tray is Windows-only. On a non-Windows platform `start()` returns False and the app behaves exactly as it did before 0.7.0.
 
 ## Verification debt
 
@@ -73,9 +82,12 @@ Each item below was reviewed and none has a demonstrated failure or an observed 
 
 ## How this state was verified
 
-At the 0.6.6 release the automated suites were green: 769 tests in `tests/` (2 skipped by
-design, covering Windows-only paths), 151 GUI tests in `tests/gui/`, and a small Node test
-file for the browser extension. A scan of both suite runs found zero Tk thread errors. Each
-of the last two releases ran build, smoke, publish, install and a relaunch check. Because of
-the DNS problem recorded under Verification debt, release asset integrity was confirmed
+At the 0.7.0 tree the automated suites were green: 785 tests in `tests/` (2 skipped by
+design, covering Windows-only paths), 157 GUI tests in `tests/gui/`, and 14 passing Node
+tests for the browser extension. The tray suite includes a Windows-only test
+(`RealTrayTests` in `tests/unit/test_tray.py`) that creates a real notification-area icon, so
+the tray is exercised against Win32 rather than only against a fake. A scan of both suite
+runs found zero Tk thread errors. Each release through 0.6.6 ran build, smoke, publish,
+install and a relaunch check; 0.7.0 is built but not yet published. Because of the DNS
+problem recorded under Verification debt, release asset integrity at 0.6.6 was confirmed
 through the GitHub API instead of `tools/verify_release.py`.
