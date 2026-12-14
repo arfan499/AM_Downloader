@@ -1209,6 +1209,55 @@ class MainWindowTests(ServerTestCase):
         self.assertEqual(rows.calls["remove"], [],
                          "a cancelled removal still commanded the controller")
 
+    def test_context_menu_remove_acts_on_the_whole_selection(self):
+        # The defect: right-clicking inside a multi-row selection keeps every selected row
+        # (_on_right_click only replaces the selection when the clicked row is outside it),
+        # but the menu's Remove used to act on _menu_row alone.  It must confirm once for the
+        # whole selection, exactly like the toolbar button and <Delete>.
+        rows = self._use_fake_rows(
+            self._view("a", "active"), self._view("b", "paused"), self._view("c", "complete"))
+        self.window._sync_rows()
+        self.assertEqual(self.window.tree.get_children(), ("a", "b", "c"))
+        self.window.tree.selection_set(("a", "b", "c"))
+        self.window._menu_row = "b"
+        # The menu label names the size of the batch it is about to run.
+        self.window._configure_menu()
+        label = str(self.window._row_menu.entrycget(self.window._menu_indices["remove"],
+                                                     "label"))
+        self.assertIn("3", label,
+                      f"the remove label does not name the 3-row selection: {label!r}")
+        shown = self._answer_remove_dialog("remove")
+        self.window._run_menu_action("remove")
+        self.assertEqual(len(shown), 1, "the menu Remove must ask once for the whole selection")
+        self.assertIn("3", shown[0]["text"],
+                      f"the confirmation does not name the selection count: {shown[0]['text']!r}")
+        self.assertEqual(rows.calls["remove"], ["a", "b", "c"],
+                         "the menu Remove ignored the multi-row selection")
+        self.assertEqual(rows.delete_flags, [False, False, False])
+        # Untouched rows stay untouched.
+        self.assertEqual(rows.calls["pause"], [])
+        self.assertEqual(rows.calls["resume"], [])
+
+    def test_context_menu_remove_single_selection_removes_only_that_row(self):
+        # _on_right_click semantics on a row outside any selection: the selection becomes
+        # that one row, and the menu Remove must act on exactly it - one dialog, one call.
+        rows = self._use_fake_rows(
+            self._view("a", "active"), self._view("b", "paused"), self._view("c", "complete"))
+        self.window._sync_rows()
+        self.window.tree.selection_set("b")
+        self.window._menu_row = "b"
+        self.window._configure_menu()
+        label = str(self.window._row_menu.entrycget(self.window._menu_indices["remove"],
+                                                     "label"))
+        self.assertEqual(label, TEXT["action_remove"],
+                         "a single target must keep the plain Remove label")
+        shown = self._answer_remove_dialog("remove")
+        self.window._run_menu_action("remove")
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(rows.calls["remove"], ["b"],
+                         "the menu Remove did not act on the single selected row")
+        self.assertEqual(rows.delete_flags, [False])
+
     def test_open_file_menu_action_launches_the_finished_file(self):
         view = self._view("a", "complete")
         path = Path(view.path)

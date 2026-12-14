@@ -2,6 +2,15 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.4 - 2026-12-14
+
+### Fixed
+- **Right-click Remove now removes the whole selection.** Selecting several rows and choosing
+  Remove from the right-click menu used to remove only the row you right-clicked, silently
+  ignoring the rest of the selection, while the toolbar button and the Delete key removed them
+  all. The menu item now acts on the same set as the toolbar, and its label says how many rows
+  it will remove, e.g. `Remove (3)`.
+
 ## 0.6.3 - 2026-12-11
 
 ### Fixed

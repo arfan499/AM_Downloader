@@ -1510,6 +1510,15 @@ class MainWindow:
                 self._row_menu.entryconfigure(
                     item_index, label=TEXT["clear_completed_count"].format(count=completed),
                     state="normal" if enabled else "disabled")
+            elif action == "remove":
+                # Remove now acts on the whole selection, so a multi-row selection gets a
+                # count in the label; a single target keeps the plain "Remove".
+                count = len(self._selected_ids())
+                label = (TEXT["action_remove_count"].format(count=count)
+                         if count > 1 else TEXT["action_remove"])
+                self._row_menu.entryconfigure(
+                    item_index, label=label,
+                    state="normal" if enabled else "disabled")
             else:
                 self._row_menu.entryconfigure(item_index,
                                               state="normal" if enabled else "disabled")
@@ -1537,7 +1546,13 @@ class MainWindow:
                 self._open_file_for(view)
                 return
             elif action == "remove":
-                self._confirm_remove([download_id])
+                # ``_on_right_click`` deliberately keeps an existing multi-row selection when
+                # the click lands inside it, so Remove must batch over the whole selection --
+                # exactly like the toolbar button and the <Delete> key.  ``_selected_ids()`` is
+                # the correct target set in both cases (it holds the single clicked row when
+                # that row was outside any selection); fall back to the menu row only if the
+                # selection is somehow empty.
+                self._confirm_remove(self._selected_ids() or [download_id])
                 return
             elif action == "clear_completed":
                 self._clear_completed()

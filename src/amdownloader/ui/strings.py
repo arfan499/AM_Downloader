@@ -154,6 +154,7 @@ TEXT: dict[str, str] = {    # window
     "action_show_error": "Show error",
     "action_open_file": "Open file",
     "action_remove": "Remove",
+    "action_remove_count": "Remove ({count})",
     "action_clear_completed": "Clear completed",
     "error_no_message": "No error recorded for this download.",
     # settings dialog
