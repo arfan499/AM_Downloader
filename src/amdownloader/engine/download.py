@@ -176,15 +176,24 @@ class DownloadEngine:
 
     def __init__(self, config: EngineConfig, plan: DownloadPlan | None = None,
                  resume_tasks: Sequence[SegmentTask] | None = None,
-                 expected_etag: str | None = None,
+                 expected_validator: str | None = None,
                  expected_size: int | None = None,
                  progress_store: ProgressStore | None = None,
                  progress_callback: Callable[[EngineProgress], None] | None = None,
-                 stop_event: threading.Event | None = None) -> None:
+                 stop_event: threading.Event | None = None,
+                 expected_etag: str | None = None) -> None:
         self.config = config
         self.plan = plan
         self.resume_tasks = list(resume_tasks) if resume_tasks else None
-        self.expected_etag = expected_etag
+        #: The persisted strong-or-weak validator of the object the saved bytes belong to:
+        #: ``record.etag or record.last_modified``, i.e. the same identity the engine puts in
+        #: ``If-Range``.  ``None`` means "nothing was persisted to compare against", which is
+        #: not the same as "the object is unchanged" - see :meth:`_resume_is_stale`.
+        self.expected_validator = expected_validator
+        if self.expected_validator is None and expected_etag is not None:
+            # Deprecated alias kept for out-of-tree callers; it names only the strong half
+            # of the validator, so it is strictly weaker than ``expected_validator``.
+            self.expected_validator = expected_etag
         self.expected_size = expected_size
         self.progress_store: ProgressStore = progress_store or NullProgressStore()
         self.progress_callback = progress_callback
@@ -363,18 +372,33 @@ class DownloadEngine:
             return []
         resume = self.resume_tasks
         if resume:
-            stale = False
-            if not plan.ranges_ok:
-                stale = True
-            if self.expected_size is not None and self.expected_size != plan.size:
-                stale = True
-            if (self.expected_etag is not None and plan.etag is not None
-                    and self.expected_etag != plan.etag):
-                stale = True
-            if not stale:
+            if self._resume_is_stale(plan):
+                self.restarts += 1
+            else:
                 return [task.clone() for task in resume]
-            self.restarts += 1
         return initial_tasks(plan.size, self._connections(plan))
+
+    def _resume_is_stale(self, plan: DownloadPlan) -> bool:
+        """True when the saved part bytes cannot be proven to belong to *plan*.
+
+        The bytes already on disk are only reusable against the *same* remote object, and
+        the only identity a server gives us is its validator: the ETag when it sends one,
+        otherwise ``Last-Modified`` - exactly the value the worker later puts in
+        ``If-Range``.  Comparing ETags alone was the defect: on a server that sends only
+        ``Last-Modified``, a same-size replacement changed the weak validator while the
+        (absent) ETag comparison stayed silent, so the engine kept the old head and pasted
+        new bytes behind it and reported success.
+
+        A missing ``expected_validator`` is stale too: with nothing persisted there is no
+        way to prove the saved bytes belong here, and guessing is what mixed generations.
+        """
+        if not plan.ranges_ok:
+            return True
+        if self.expected_size is not None and self.expected_size != plan.size:
+            return True
+        if self.expected_validator is None:
+            return True
+        return self.expected_validator != plan.validator
 
     def _connections(self, plan: DownloadPlan) -> int:
         if plan.size is None:

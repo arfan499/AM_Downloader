@@ -172,7 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             existing = repository.find_download(args.url, dest)
 
         resume_tasks: list[SegmentTask] | None = None
-        expected_etag = None
+        existing_validator: str | None = None
         expected_size = None
         part_path = Path(str(dest) + ".amdl-part")
         if existing is not None and args.resume and not args.restart:
@@ -185,12 +185,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print("part file missing or wrong size; restarting from byte 0",
                           file=sys.stderr)
                     resume_tasks = None
-            expected_etag = existing.etag
+            existing_validator = existing.etag or existing.last_modified
             expected_size = existing.size
             download_id = existing.id
-            if resume_tasks and plan.etag is not None and existing.etag is not None \
-                    and plan.etag != existing.etag:
-                print("resource changed (ETag differs); restarting from byte 0",
+            if resume_tasks and (existing_validator is None
+                                 or existing_validator != plan.validator):
+                print("resource changed (no matching validator); restarting from byte 0",
                       file=sys.stderr)
                 resume_tasks = None
 
@@ -217,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_segment_bytes=int(args.min_segment_mb * 1024 * 1024))
         engine = DownloadEngine(
             config, plan=plan, resume_tasks=resume_tasks,
-            expected_etag=expected_etag if resume_tasks is not None else None,
+            expected_validator=existing_validator if resume_tasks is not None else None,
             expected_size=expected_size if resume_tasks is not None else None,
             progress_store=store)
 

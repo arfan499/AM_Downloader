@@ -37,6 +37,7 @@ from amdownloader.engine.httpc import _redact_password
 from amdownloader.engine.planner import DownloadPlan, probe
 from amdownloader.engine.playlist import stream_paths
 from amdownloader.engine.segmenter import SegmentTask
+from amdownloader.fs.naming import _split_extension  # shared with unique_path: one rule only
 from amdownloader.fs.naming import filename_from_url, safe_target, sanitize_filename, unique_path
 from amdownloader.store.db import Database
 from amdownloader.store.repository import (
@@ -239,6 +240,13 @@ class DownloadController:
         self._db_ops: queue.SimpleQueue[tuple[Any, ...]] = queue.SimpleQueue()
         self._links: dict[str, _Link] = {}
         self._pending: list[str] = []
+        #: Destination paths claimed by live runner threads, canonical and case-folded.
+        #: A download owns ``dest`` *and* ``dest + PART_SUFFIX``; two runners resolving the
+        #: same name in the same folder would share both, and the part-file ``os.replace``
+        #: commit would hand one download the other's bytes.  On-disk existence is not
+        #: enough to see that: while a download runs only the part file exists.
+        self._reserved_dests: set[str] = set()
+        self._reserved_lock = threading.Lock()
         self._views: dict[str, DownloadView] = {}
         self._add_results: deque[AddResult] = deque(maxlen=_ADD_RESULTS_CAP)
         self._start_counter = 0
@@ -921,16 +929,26 @@ class DownloadController:
 
     def _runner_main(self, link: _Link) -> None:
         engine: DownloadEngine | None = None
+        reserved: Path | None = None
         try:
             headers = self._request_headers(link)
-            plan = probe(link.record.url, headers=headers, timeout=PROBE_TIMEOUT)
+            # The probe is a real network request and it decides the plan for every byte
+            # that follows, so it must go through the proxy the owner configured - not the
+            # one the environment happens to advertise.  ``proxy=""`` is passed explicitly
+            # for the same reason: an omitted keyword means "resolve from the environment".
+            plan = probe(link.record.url, headers=headers, timeout=PROBE_TIMEOUT,
+                         proxy=self._settings.proxy,
+                         proxy_password=getattr(self._settings, "proxy_password", ""))
             dest = self._resume_destination(link, plan)
             if dest is None:
                 folder = Path(link.folder)
                 name = sanitize_filename(link.filename) if link.filename else plan.filename
-                dest = safe_target(folder, name)
-                if dest.exists():
-                    dest = unique_path(dest)
+                dest = self._reserve_destination(folder, name)
+            else:
+                # A resumed download owns the path it already wrote to; claim it, never
+                # rename it, so a fresh download with the same name routes around it.
+                dest = self._claim_destination(dest)
+            reserved = dest
             if link.stop.is_set():
                 self._post("stopped", link.id)
                 return
@@ -948,7 +966,11 @@ class DownloadController:
                                   proxy_password=getattr(self._settings, "proxy_password", ""))
             engine = DownloadEngine(
                 config, plan=plan, resume_tasks=link.resume_tasks,
-                expected_etag=link.record.etag if link.resume_tasks else None,
+                # The whole persisted validator, not just the ETag: an ETag-less server
+                # identifies the object by Last-Modified, and resume is only safe against
+                # the object the saved bytes belong to.
+                expected_validator=((link.record.etag or link.record.last_modified)
+                                    if link.resume_tasks else None),
                 expected_size=link.record.size if link.resume_tasks else None,
                 progress_store=_ProgressSink(self._db_ops, link.id),
                 progress_callback=lambda progress: self._publish_progress(link.id, progress),
@@ -962,6 +984,57 @@ class DownloadController:
         except BaseException as exc:
             link.engine = None
             self._post("failed", link.id, _describe(exc))
+        finally:
+            # Every exit path - success, stop, removal, exception - frees the name, so a
+            # finished or failed download never shadows the next one of the same name.
+            self._release_destination(reserved)
+
+    # -- destination reservations (runner threads, lock serialised) -----------
+
+    @staticmethod
+    def _dest_key(path: str | os.PathLike[str]) -> str:
+        """Canonical identity of a destination: case-, symlink- and 8.3-folded.
+
+        ``normpath`` alone is not enough on Windows: the same file can be spelled with a
+        short (``ARFANM~1``) or long directory name, and ``safe_target`` resolves to the
+        long form, so a resume path handed over verbatim would otherwise look like a
+        different destination from a freshly resolved one.  ``realpath`` is what
+        :meth:`pathlib.Path.resolve` uses, so both spellings collapse to one key.
+        """
+        return os.path.normcase(os.path.realpath(os.fspath(path)))
+
+    def _reserve_destination(self, folder: str | os.PathLike[str],
+                             name: str) -> Path:
+        """Claim a free destination for *name* in *folder*; the claim is held by the caller.
+
+        Serialises through ``_reserved_lock`` so two runners that start at the same moment
+        cannot both be handed the same path: the second sees the first one's entry and moves
+        on to ``name (1).ext``, exactly the rule :func:`~amdownloader.fs.naming.unique_path`
+        applies to files that already exist on disk.
+        """
+        base = safe_target(folder, name)
+        with self._reserved_lock:
+            candidate = base
+            counter = 1
+            while candidate.exists() or self._dest_key(candidate) in self._reserved_dests:
+                stem, ext = _split_extension(base.name)
+                candidate = base.parent / f"{stem} ({counter}){ext}"
+                counter += 1
+            self._reserved_dests.add(self._dest_key(candidate))
+        return candidate
+
+    def _claim_destination(self, path: Path) -> Path:
+        """Register a destination chosen elsewhere (a resume), without renaming it."""
+        with self._reserved_lock:
+            self._reserved_dests.add(self._dest_key(path))
+        return path
+
+    def _release_destination(self, path: str | os.PathLike[str] | None) -> None:
+        """Free a claimed destination.  Idempotent: releasing twice is not an error."""
+        if not path:
+            return
+        with self._reserved_lock:
+            self._reserved_dests.discard(self._dest_key(path))
 
     def _request_headers(self, link: _Link) -> dict[str, str] | None:
         """Merge the per-record referer with the host profile for this URL (feature: per-host

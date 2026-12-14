@@ -163,7 +163,15 @@ def _probe_get(connection: HttpConnection, url: str,
             return _plan_from_headers(response, response.url, size, False)
         if response.status == 416:
             _, _, total = _parse_content_range(response.header("Content-Range"))
-            return _plan_from_headers(response, response.url, total or 0, False)
+            if total is None:
+                # ``416`` with no usable ``Content-Range`` says nothing about the resource.
+                # Guessing size 0 here would let the engine commit a zero-byte file and call
+                # the download complete, so the answer must stay an error.
+                raise _status_error(response)
+            # ``bytes */0`` is a genuinely empty resource; ``bytes */N`` means the server
+            # rejected the ``bytes=0-0`` probe on an N-byte resource, so the plan keeps the
+            # real size and turns ranges off (single stream).
+            return _plan_from_headers(response, response.url, total, False)
         raise _status_error(response)
     finally:
         response.close()

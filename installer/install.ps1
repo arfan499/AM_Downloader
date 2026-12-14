@@ -26,7 +26,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $AppName    = 'AM Downloader'
-$Version    = '0.6.4'
+$Version    = '0.6.5'
 $Publisher  = 'Arfan Mahmood'
 $ExeName    = 'AMDownloader.exe'
 

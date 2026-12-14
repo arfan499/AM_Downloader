@@ -2,6 +2,32 @@
 
 All notable changes to AM Downloader. Version numbers follow semver.
 
+## 0.6.5 - 2026-12-14
+
+### Fixed
+- **Two downloads with the same name can no longer overwrite each other.** Destination names
+  are now claimed before a download starts writing, so a second download of the same filename
+  into the same folder becomes `name (1).ext` instead of sharing the first one's output and
+  its `.amdl-part` working file. Previously only the *final* file was checked for existence,
+  and during a download only the part file exists - so both downloads picked the same path.
+- **Resume can no longer paste new bytes behind old ones.** A resume is reused only when the
+  remote object's validator (ETag, or `Last-Modified` when there is no ETag) still matches the
+  one saved with the part file. A same-size replacement on a server that sends only
+  `Last-Modified` used to resume silently and produce a mixed file reported as successful; a
+  server that sends no validator at all now restarts from byte 0 rather than guessing.
+- **The first request now uses the configured proxy.** The metadata probe that decides the
+  whole download ran without the proxy settings and could resolve one from the environment,
+  so on a SOCKS-only network a download failed before it started.
+- **HTTP 416 can no longer become a successful empty file.** A `416 Range Not Satisfiable`
+  with no usable `Content-Range` is now an error; with a real total the download falls back to
+  a single full stream at that size. A genuinely empty resource (`bytes */0`) still completes.
+- **The CLI resumes by the same rule** (`ETag` or `Last-Modified`), and refuses a resume it
+  cannot validate instead of silently restarting.
+
+### Tooling
+- `tools/verify_release.py` now exits non-zero when any asset is not `OK` or when the published
+  tag does not match the built version. Previously it printed `CHECK` and exited 0.
+
 ## 0.6.4 - 2026-12-14
 
 ### Fixed

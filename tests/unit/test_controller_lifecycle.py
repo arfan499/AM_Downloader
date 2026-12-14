@@ -960,5 +960,452 @@ class ControllerRemoveFilesTests(unittest.TestCase):
         self.assertEqual(states, ["removed"])
 
 
+class RunnerHarnessMixin:
+    """Shared plumbing for tests that drive ``_runner_main`` directly.
+
+    ``_runner_main`` is the runner thread's body: probe -> destination choice -> engine
+    construction -> ``engine.run()``.  These tests install a fake ``probe`` and a fake
+    ``DownloadEngine`` in the controller module, so the assertions are about what the
+    controller *decided* (which destination, which keyword arguments, which reservation is
+    held) with no sockets and no SQLite writes from the runner.
+    """
+
+    def _plan(self, name: str = "same.bin", size: int = 1024):
+        from amdownloader.engine.planner import DownloadPlan
+
+        return DownloadPlan(size=size, ranges_ok=True, etag='"v1"', last_modified=None,
+                            filename=name, final_url=f"https://example.com/{name}")
+
+    def _link(self, download_id: str, name: str = "same.bin"):
+        from amdownloader.app.controller import _Link
+        from amdownloader.store.repository import DownloadRecord
+
+        record = DownloadRecord(
+            id=download_id, url=f"https://example.com/{name}", final_path="", part_path="",
+            size=1024, etag=None, last_modified=None, content_type=None, state="queued",
+            conns=2)
+        return _Link(id=download_id, record=record, folder=self.folder, filename=None,
+                     conns=2, stop=threading.Event())
+
+    def _fake_engine(self, configs: list, engine_kwargs: list, *,
+                     ready: threading.Event | None = None,
+                     barrier: threading.Barrier | None = None,
+                     hold: threading.Event | None = None,
+                     raises: BaseException | None = None):
+        class FakeEngine:
+            def __init__(self, config, *args, **kwargs):
+                configs.append(config)
+                engine_kwargs.append(kwargs)
+                if ready is not None:
+                    ready.set()
+
+            def run(self):
+                if raises is not None:
+                    raise raises
+                if barrier is not None:
+                    barrier.wait(5)
+                if hold is not None:
+                    hold.wait(5)
+                return type("Result", (), {"complete": True, "path": "", "size": 0,
+                                           "sha256": "", "fetched_bytes": 0,
+                                           "restarts": 0, "error": None})()
+
+        return FakeEngine
+
+    def _install_fakes(self, engine_cls, plan) -> None:
+        """Patch the runner's ``probe``/``DownloadEngine`` for the whole test.
+
+        Started, not scoped: a runner thread looks those names up on its own schedule, so
+        a ``with`` block that ends when the threads are merely *started* would let a slow
+        runner reach the real network probe.  ``addCleanup`` stops them after the test has
+        joined every thread.
+        """
+        from unittest.mock import patch
+
+        probe_patch = patch("amdownloader.app.controller.probe", return_value=plan)
+        engine_patch = patch("amdownloader.app.controller.DownloadEngine", engine_cls)
+        probe_patch.start()
+        engine_patch.start()
+        self.addCleanup(engine_patch.stop)
+        self.addCleanup(probe_patch.stop)
+
+    def _start_runners(self, links) -> list[threading.Thread]:
+        threads = [threading.Thread(target=self.controller._runner_main, args=(link,),
+                                    name=f"runner-{link.id}", daemon=True)
+                   for link in links]
+        for thread in threads:
+            thread.start()
+        return threads
+
+    def _queued(self, kind: str) -> list[tuple[Any, ...]]:
+        items: list[tuple[Any, ...]] = []
+        while True:
+            try:
+                item = self.controller._commands.get_nowait()
+            except queue.Empty:
+                return [i for i in items if i[0] == kind]
+            items.append(item)
+
+
+class ControllerDestinationReservationTests(RunnerHarnessMixin, unittest.TestCase):
+    """V1: two live downloads of the same name must never share a destination or part file.
+
+    Before the fix both runners resolved ``same.bin`` (the final file does not exist yet,
+    only its ``.amdl-part``, and neither runner looked at the other's reservation), so both
+    the ``EngineConfig.dest`` and the ``EngineConfig.part_path`` collided and the second
+    ``os.replace`` committed over the first one's bytes.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-dest-")
+        self.addCleanup(self._tmp.cleanup)
+        self.folder = self._tmp.name
+        settings = Settings(default_folder=self.folder).normalized()
+        db_path = os.path.join(self.folder, "state.db")
+        self.controller = DownloadController(EventBus(), settings=settings, db_path=db_path)
+        self.controller._db = Database(db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+
+    # -- (a) two live runners, same name --------------------------------------
+
+    def test_two_concurrent_same_name_downloads_get_different_destinations(self) -> None:
+        configs: list[object] = []
+        kwargs: list[dict] = []
+        both_live = threading.Event()
+        hold = threading.Event()
+        barrier = threading.Barrier(2, action=both_live.set)
+        engine_cls = self._fake_engine(configs, kwargs, barrier=barrier, hold=hold)
+        links = [self._link("dl-1"), self._link("dl-2")]
+        self._install_fakes(engine_cls, self._plan())
+        try:
+            threads = self._start_runners(links)
+            self.assertTrue(both_live.wait(5), "both runners must be live at once")
+            self.assertEqual(len(configs), 2, "the engine was not built twice")
+            names = sorted(os.path.basename(os.fspath(config.dest)) for config in configs)
+            self.assertEqual(names, ["same (1).bin", "same.bin"],
+                             "two live downloads must not resolve the same destination")
+            parts = [os.fspath(config.part_path) for config in configs]
+            self.assertEqual(len(set(parts)), 2, f"the part paths collide: {parts}")
+            for config in configs:
+                self.assertEqual(os.fspath(config.part_path),
+                                 os.fspath(config.dest) + ".amdl-part",
+                                 "the part file must belong to the reserved destination")
+            self.assertEqual(len(self.controller._reserved_dests), 2,
+                             "each live runner must hold exactly one reservation")
+        finally:
+            hold.set()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), "a held runner must finish once released")
+        self.assertEqual(self.controller._reserved_dests, set(),
+                         "every reservation must be released when the runner exits")
+
+    # -- (b) the next free name while both are live, and no leak afterwards ----
+
+    def test_third_reservation_while_both_live_takes_the_next_free_name(self) -> None:
+        configs: list[object] = []
+        kwargs: list[dict] = []
+        both_live = threading.Event()
+        hold = threading.Event()
+        barrier = threading.Barrier(2, action=both_live.set)
+        engine_cls = self._fake_engine(configs, kwargs, barrier=barrier, hold=hold)
+        links = [self._link("dl-1"), self._link("dl-2")]
+        self._install_fakes(engine_cls, self._plan())
+        try:
+            threads = self._start_runners(links)
+            self.assertTrue(both_live.wait(5))
+            third = self.controller._reserve_destination(self.folder, "same.bin")
+            self.assertEqual(os.path.basename(os.fspath(third)), "same (2).bin",
+                             "the next claim must skip both live reservations")
+            self.assertEqual(len(self.controller._reserved_dests), 3)
+            self.controller._release_destination(third)
+            self.assertEqual(len(self.controller._reserved_dests), 2)
+            self.controller._release_destination(third)  # idempotent
+            self.assertEqual(len(self.controller._reserved_dests), 2)
+        finally:
+            hold.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(self.controller._reserved_dests, set(), "no reservation may leak")
+        again = self.controller._reserve_destination(self.folder, "same.bin")
+        self.assertEqual(os.path.basename(os.fspath(again)), "same.bin",
+                         "a freed name must be claimable from the start again")
+        self.controller._release_destination(again)
+
+    # -- (c) release on every early exit ---------------------------------------
+
+    def test_an_engine_failure_releases_the_reservation(self) -> None:
+        configs: list[object] = []
+        engine_cls = self._fake_engine(configs, [], raises=RuntimeError("boom"))
+        link = self._link("dl-1")
+        from unittest.mock import patch
+
+        with patch("amdownloader.app.controller.probe", return_value=self._plan()), \
+                patch("amdownloader.app.controller.DownloadEngine", engine_cls):
+            self.controller._runner_main(link)
+        self.assertEqual(self._queued("failed"), [("failed", "dl-1", "RuntimeError: boom")])
+        self.assertEqual(self.controller._reserved_dests, set(),
+                         "a failed runner must free the name it claimed")
+        self.controller._release_destination(configs[0].dest)  # idempotent, still empty
+        self.assertEqual(self.controller._reserved_dests, set())
+        again = self.controller._reserve_destination(self.folder, "same.bin")
+        self.assertEqual(os.path.basename(os.fspath(again)), "same.bin",
+                         "a failed runner must hand the plain name back to the next download")
+        self.controller._release_destination(again)
+        self.assertEqual(self.controller._reserved_dests, set())
+
+    def test_a_probe_failure_releases_nothing_and_claims_nothing(self) -> None:
+        from unittest.mock import patch
+
+        from amdownloader.engine.errors import TransientError
+
+        link = self._link("dl-1")
+        with patch("amdownloader.app.controller.probe",
+                   side_effect=TransientError("no route")):
+            self.controller._runner_main(link)
+        self.assertEqual(self._queued("failed"), [("failed", "dl-1", "TransientError: no route")])
+        self.assertEqual(self.controller._reserved_dests, set())
+
+    def test_a_stopped_runner_releases_the_reservation(self) -> None:
+        configs: list[object] = []
+        engine_cls = self._fake_engine(configs, [])
+        link = self._link("dl-1")
+        link.stop.set()
+        from unittest.mock import patch
+
+        with patch("amdownloader.app.controller.probe", return_value=self._plan()), \
+                patch("amdownloader.app.controller.DownloadEngine", engine_cls):
+            self.controller._runner_main(link)
+        self.assertEqual([item[0] for item in self._all_queued()], ["stopped"])
+        self.assertEqual(configs, [], "a stopped runner must not build an engine")
+        self.assertEqual(self.controller._reserved_dests, set(),
+                         "the stop path must free the name it claimed before checking stop")
+        again = self.controller._reserve_destination(self.folder, "same.bin")
+        self.assertEqual(os.path.basename(os.fspath(again)), "same.bin",
+                         "a stopped runner must hand the plain name back to the next download")
+        self.controller._release_destination(again)
+        self.assertEqual(self.controller._reserved_dests, set())
+
+    def _all_queued(self) -> list[tuple[Any, ...]]:
+        items: list[tuple[Any, ...]] = []
+        while True:
+            try:
+                items.append(self.controller._commands.get_nowait())
+            except queue.Empty:
+                return items
+
+    # -- (d) a resumed download owns its recorded path -------------------------
+
+    def test_a_resume_registers_the_recorded_destination_without_renaming(self) -> None:
+        from pathlib import Path
+
+        from amdownloader.util.paths import part_path
+
+        recorded = os.path.join(self.folder, "same.bin")
+        part = os.fspath(part_path(recorded))
+        with open(part, "wb") as handle:
+            handle.write(b"\0" * 1024)  # matches the plan size, so the resume is real
+
+        configs: list[object] = []
+        ready = threading.Event()
+        hold = threading.Event()
+        engine_cls = self._fake_engine(configs, [], ready=ready, hold=hold)
+        link = self._link("dl-1")
+        link.resume = True
+        link.record.final_path = recorded
+        link.record.part_path = part
+
+        from unittest.mock import patch
+
+        with patch("amdownloader.app.controller.probe", return_value=self._plan()), \
+                patch("amdownloader.app.controller.DownloadEngine", engine_cls):
+            thread = threading.Thread(target=self.controller._runner_main, args=(link,),
+                                      daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(5), "the resumed engine was never built")
+                self.assertEqual(os.fspath(configs[0].dest), recorded,
+                                 "a resumed download must keep the path it already owns")
+                self.assertIn(self.controller._dest_key(recorded),
+                              self.controller._reserved_dests,
+                              "a resumed download must still book its destination")
+                fresh = self.controller._reserve_destination(self.folder, "same.bin")
+                self.assertEqual(os.path.basename(os.fspath(fresh)), "same (1).bin",
+                                 "a new download must route around the resumed path")
+                self.controller._release_destination(fresh)
+            finally:
+                hold.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.controller._reserved_dests, set())
+        self.assertEqual(Path(part).stat().st_size, 1024,
+                         "the reservation must not touch the resumed part file")
+
+    def test_a_stale_resume_falls_back_to_a_reserved_name(self) -> None:
+        from amdownloader.util.paths import part_path
+
+        recorded = os.path.join(self.folder, "same.bin")
+        part = os.fspath(part_path(recorded))
+        with open(part, "wb") as handle:
+            handle.write(b"\0" * 10)  # wrong size: the resume is rejected
+
+        configs: list[object] = []
+        engine_cls = self._fake_engine(configs, [])
+        link = self._link("dl-1")
+        link.resume = True
+        link.record.final_path = recorded
+        link.record.part_path = part
+
+        from unittest.mock import patch
+
+        with patch("amdownloader.app.controller.probe", return_value=self._plan()), \
+                patch("amdownloader.app.controller.DownloadEngine", engine_cls):
+            self.controller._runner_main(link)
+        # The recorded path can arrive in 8.3 form (``ARFANM~1``); the controller resolves
+        # to the long form, so compare canonical identities, not raw spellings.
+        self.assertEqual(self.controller._dest_key(configs[0].dest),
+                         self.controller._dest_key(recorded))
+        self.assertEqual(os.path.basename(os.fspath(configs[0].dest)), "same.bin",
+                         "a rejected resume must fall back to this folder's normal name, "
+                         "not a renamed duplicate")
+        self.assertEqual(self.controller._reserved_dests, set())
+
+
+class ControllerProbeProxyTests(RunnerHarnessMixin, unittest.TestCase):
+    """V4: the very first network request must use the configured proxy.
+
+    The runner probed the URL with no ``proxy`` argument at all, so ``HttpConnection``
+    resolved one from the *environment* while every later engine request used the proxy the
+    user had configured.  A download could therefore be probed over a route the owner never
+    chose (or blocked the probe entirely), and the probe's answer decided the whole plan.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-proxy-")
+        self.addCleanup(self._tmp.cleanup)
+        self.folder = self._tmp.name
+        self.settings = Settings(default_folder=self.folder).normalized()
+        db_path = os.path.join(self.folder, "state.db")
+        self.controller = DownloadController(EventBus(), settings=self.settings,
+                                             db_path=db_path)
+        self.controller._db = Database(db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+
+    def _probe_kwargs(self, *, proxy: str, proxy_password: str) -> dict[str, Any]:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        self.controller._settings = replace(self.settings, proxy=proxy,
+                                            proxy_password=proxy_password)
+        seen: dict[str, Any] = {}
+
+        def fake_probe(url: str, **kwargs: Any):
+            seen["url"] = url
+            seen.update(kwargs)
+            return self._plan()
+
+        configs: list[object] = []
+        engine_cls = self._fake_engine(configs, [])
+        link = self._link("dl-1")
+        with patch("amdownloader.app.controller.probe", side_effect=fake_probe), \
+                patch("amdownloader.app.controller.DownloadEngine", engine_cls):
+            self.controller._runner_main(link)
+        self.assertIn("url", seen, "the runner never probed the URL")
+        self.assertEqual(os.fspath(configs[0].proxy), proxy,
+                         "the engine must keep getting the same proxy as the probe")
+        return seen
+
+    def test_the_probe_gets_the_configured_socks5_proxy(self) -> None:
+        seen = self._probe_kwargs(proxy="socks5://127.0.0.1:1080", proxy_password="pw")
+        self.assertIn("proxy", seen, "the probe must be given the proxy keyword explicitly")
+        self.assertEqual(seen["proxy"], "socks5://127.0.0.1:1080")
+        self.assertEqual(seen["proxy_password"], "pw")
+
+    def test_an_empty_proxy_is_passed_as_empty_not_omitted(self) -> None:
+        """Omitting the keyword lets an environment proxy sneak into the first request."""
+        seen = self._probe_kwargs(proxy="", proxy_password="")
+        self.assertIn("proxy", seen)
+        self.assertEqual(seen["proxy"], "")
+        self.assertIn("proxy_password", seen)
+        self.assertEqual(seen["proxy_password"], "")
+
+    def test_a_password_only_proxy_spec_never_reaches_the_probe_kwargs_unpaired(self) -> None:
+        seen = self._probe_kwargs(proxy="http://127.0.0.1:8888", proxy_password="hunter2")
+        self.assertNotIn("hunter2", os.fspath(seen["url"]),
+                         "the password must not be smuggled into the URL")
+        self.assertEqual(seen["proxy_password"], "hunter2")
+
+
+class ControllerResumeIdentityTests(RunnerHarnessMixin, unittest.TestCase):
+    """V2 at the controller boundary: the expected identity is the whole validator."""
+
+    def setUp(self) -> None:
+        import tempfile
+        from amdownloader.app.settings import Settings
+        from amdownloader.store.db import Database
+        from amdownloader.store.repository import DownloadRepository
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="amdl-validator-")
+        self.addCleanup(self._tmp.cleanup)
+        self.folder = self._tmp.name
+        settings = Settings(default_folder=self.folder).normalized()
+        db_path = os.path.join(self.folder, "state.db")
+        self.controller = DownloadController(EventBus(), settings=settings, db_path=db_path)
+        self.controller._db = Database(db_path)
+        self.addCleanup(self.controller._db.close)
+        self.controller._repo = DownloadRepository(self.controller._db)
+
+    def _kwargs_for(self, *, etag: str | None, last_modified: str | None,
+                    with_resume: bool) -> dict[str, Any]:
+        from unittest.mock import patch
+
+        from amdownloader.engine.segmenter import SegmentTask
+
+        configs: list[object] = []
+        kwargs: list[dict] = []
+        engine_cls = self._fake_engine(configs, kwargs)
+        link = self._link("dl-1")
+        link.record.etag = etag
+        link.record.last_modified = last_modified
+        if with_resume:
+            link.resume_tasks = [SegmentTask(idx=0, start=0, end=1023, pos=512)]
+        with patch("amdownloader.app.controller.probe", return_value=self._plan()), \
+                patch("amdownloader.app.controller.DownloadEngine", engine_cls):
+            self.controller._runner_main(link)
+        return kwargs[0]
+
+    def test_a_last_modified_only_record_carries_its_validator_to_the_engine(self) -> None:
+        """The V2 gap at the controller: an ETag-less record used to say "no identity"."""
+        kwargs = self._kwargs_for(etag=None, last_modified='"lm-1"', with_resume=True)
+        self.assertIn("expected_validator", kwargs,
+                      "the controller must hand the engine the persisted validator")
+        self.assertEqual(kwargs["expected_validator"], '"lm-1"')
+
+    def test_the_etag_wins_when_both_validators_are_persisted(self) -> None:
+        kwargs = self._kwargs_for(etag='"v1"', last_modified='"lm-1"', with_resume=True)
+        self.assertEqual(kwargs["expected_validator"], '"v1"')
+
+    def test_without_resume_tasks_the_expected_validator_is_none(self) -> None:
+        kwargs = self._kwargs_for(etag='"v1"', last_modified='"lm-1"', with_resume=False)
+        self.assertIsNone(kwargs["expected_validator"])
+
+    def test_the_deprecated_expected_etag_keyword_is_gone_from_the_call_site(self) -> None:
+        kwargs = self._kwargs_for(etag='"v1"', last_modified=None, with_resume=True)
+        self.assertNotIn("expected_etag", kwargs,
+                         "the call site must use the generalised keyword")
+
+
 if __name__ == "__main__":
     unittest.main()
